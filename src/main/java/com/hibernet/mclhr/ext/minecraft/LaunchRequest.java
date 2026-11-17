@@ -24,6 +24,9 @@ public final class LaunchRequest {
     private Map<String, String> placeholders = new LinkedHashMap<>();
     private final List<String> extraJvmArgs = new ArrayList<>();
     private final List<String> extraProgramArgs = new ArrayList<>();
+    private final List<Path> modDirectories = new ArrayList<>();
+    private boolean checkIntegrity = true;
+    private boolean deepCheck;
 
     public Side side() {
         return side;
@@ -131,6 +134,36 @@ public final class LaunchRequest {
 
     public LaunchRequest addProgramArg(String arg) {
         extraProgramArgs.add(arg);
+        return this;
+    }
+
+    /** 额外的模组目录（由驱动翻译成加载器认可的属性或视图）。 */
+    public List<Path> modDirectories() {
+        return modDirectories;
+    }
+
+    public LaunchRequest addModDirectory(Path directory) {
+        modDirectories.add(directory);
+        return this;
+    }
+
+    /** 是否在启动前做制品完整性检查（默认 true）。 */
+    public boolean checkIntegrity() {
+        return checkIntegrity;
+    }
+
+    public LaunchRequest checkIntegrity(boolean value) {
+        this.checkIntegrity = value;
+        return this;
+    }
+
+    /** 是否做全量 CRC 校验（默认 false，只查结构）。 */
+    public boolean deepCheck() {
+        return deepCheck;
+    }
+
+    public LaunchRequest deepCheck(boolean value) {
+        this.deepCheck = value;
         return this;
     }
 }

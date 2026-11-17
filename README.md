@@ -1,30 +1,43 @@
 # mclhr — multiver class loader handle runtime
 
-> 通用的 JVM 库解析 / 共享库仓 / classpath 组装运行时。
+> 通用的 JVM 库解析 / 启动计划组装 / 加载器驱动运行时。
 > 名称：**m**ulti**v**er **c**lass **l**oader **h**andle **r**untime（mclhr）。
 > 协议：LGPL-2.1（见 `LICENSE`）。
 
-mclhr 不绑定任何启动器、游戏或框架：它只做一件事——
-**把「库坐标」解析成文件路径，并组装 classpath / 启动计划**。
+mclhr 只做一件事：**决定加载器的输入是什么，并保证这些输入完整、可读、不重复。**
 
-适合：
+- 库：坐标 → 文件（扁平仓 / Maven 仓，可混排）；
+- 启动计划：版本 JSON、安装器 args 文件、classpath / 模块路径 / JVM 环境；
+- 加载器差异：由独立的 **loader-driver** 以 jar 形式提供，挂载到类型化操作总线上；
+- 预检：启动前检查制品完整性（缺失 / 重复 / 损坏 / 声明类不存在）。
 
-- 多实例启动器（多个实例共用同一份库）；
-- 带共享缓存/私有覆盖的 Java 应用；
-- HMCL、Lunar 类启动器的可复用基础设施；
-- Minecraft 的 Fabric / Forge / NeoForge 启动链路（见「Minecraft 扩展」）。
+**不做**：加载器内部的类加载、依赖求解、remap、mixin 应用、单个 mod 的兼容补丁。
+这些属于加载器自己。
+
+## 模块
+
+```
+mclhr-ld-spi            驱动契约 + 类型化操作总线 + DTO + 日志 API（零依赖，独立版本）
+mclhr                   core：总线实现、驱动注册与隔离、完整性检查、ext.minecraft、agent、CLI
+mclhr-driver-fabric     加载器驱动（独立 jar，只依赖 mclhr-ld-spi）
+mclhr-driver-forge      后续
+mclhr-driver-neoforge   后续
+```
+
+core jar 内嵌 `mclhr-ld-spi`，保证 `-javaagent:mclhr.jar` 单文件可用；
+驱动运行时由 core 的父类加载器提供契约类。
 
 ## 特性
 
-- **多 store**：按优先级从多个库仓查找，实例私有可覆盖全局共享；
-- **两种布局**：扁平仓 `group_artifact_version[-classifier].jar` 与 Maven 仓
-  `group/path/artifact/version/artifact-version[-classifier].jar`，可混排；
-- **坐标传参**：API 直接传 `group:artifact:version[:classifier]`，CLI 用 `--library`；
-- **清单**：`mclhr.json` 支持 modules / libraries，含 SHA-1 与 optional；
-- **classpath**：直接输出平台分隔符拼接的 classpath；
-- **Minecraft 扩展**：版本 JSON、安装器 args 文件、模组扫描、信雅互联诊断；
-- **Java Agent**：同一个 jar 也能以 `-javaagent` 运行，在 premain 应用
-  classpath / 系统属性 / JPMS opens、exports；
+- **多 store**：扁平仓 `group_artifact_version[-classifier].jar` 与 Maven 仓
+  `group/path/artifact/version/...` 按优先级混排；
+- **Minecraft 扩展**：版本 JSON（rules / natives / inheritsFrom）、安装器 args 文件、
+  四代启动契约、模组扫描（fabric.mod.json / mods.toml / JarJar / JiJ）；
+- **加载器驱动**：类型化操作总线（`ComposeLaunch` 等），驱动只能贡献数据、不能替换流程；
+- **驱动隔离**：每个驱动独立 ClassLoader（child-first），父加载器只暴露 `com.hibernet.mclhr.ld.*` 与 JDK；
+- **完整性预检**：`mc check`，只报缺失 / 重复 / 损坏，不解析依赖；
+- **日志**：内置 `MclhrLog`；宿主可桥接任意日志框架；classpath 有 SLF4J 时自动桥接，
+  没有时退化到 stderr；可用 `-Dmclhr.log.level=DEBUG` 打开明细；
 - **零第三方依赖**，JDK 17+。
 
 ## Java API
@@ -36,67 +49,96 @@ Mclhr mclhr = Mclhr.builder()
         .store(Path.of("shared-libraries"))                   // 全局扁平仓
         .build();
 
-// 方式 1：坐标字符串
-List<Path> jars = mclhr.resolveCoordinates(List.of(
-        "org.example:engine:1.0",
-        "org.openjfx:javafx-base:17.0.13:win"));
-
-// 方式 2：清单
-List<Path> fromManifest = mclhr.resolve(MclhrManifest.parse(json));
-
-// 方式 3：直接构造库对象
-Path engine = mclhr.resolveCoordinate("org.example:engine:1.0");
-
-// classpath
-String cp = mclhr.classpath(MclhrManifest.parse(json));
+List<Path> jars = mclhr.resolveCoordinates(List.of("org.example:engine:1.0"));
+String classpath = mclhr.classpath(MclhrManifest.parse(json));
 ```
 
-坐标格式：`group:artifact:version[:classifier][@sha1][?optional]`。
+加载器驱动（`mclhr-ld-spi`）：
+
+```java
+public final class MyDriver implements Driver {
+    @Override public DriverDescriptor descriptor() {
+        return DriverDescriptor.of("my-loader", "My Loader", "1.0.0", 100, "示例");
+    }
+    @Override public void mount(MclhrBus bus) {
+        bus.subscribe(ComposeLaunch.class, 100, (context, draft) -> {
+            if (!context.input().mainClass().startsWith("com.example.loader")) return;
+            draft.mainClass("com.example.loader.ServerMain");
+            draft.property("my.loader.home", context.instanceRoot().toString());
+            draft.artifact(ArtifactRef.optional("com.example", "loader-runtime", "1.0"));
+        });
+    }
+}
+```
+
+注册：`META-INF/services/com.hibernet.mclhr.ld.Driver`。
 
 ## CLI
 
 ```bash
-# 传坐标
-java -jar mclhr.jar resolve --library org.example:engine:1.0 --store ./libraries
-java -jar mclhr.jar classpath --library org.example:engine:1.0 --store ./libraries
+# 库
+java -jar mclhr.jar resolve   --library org.example:engine:1.0 --store ./libraries
+java -jar mclhr.jar classpath --manifest mclhr.json --store ./libraries
+java -jar mclhr.jar javafx    --store ./libraries --hmcl-home %APPDATA%\.hmcl
 
-# 传清单
-java -jar mclhr.jar resolve --manifest mclhr.json --store ./libraries
-
-# JavaFX 扩展（可选）
-java -jar mclhr.jar javafx --store ./libraries --hmcl-home %APPDATA%\.hmcl
-
-# Minecraft 扩展
+# Minecraft
 java -jar mclhr.jar mc info   --instance <dir>
 java -jar mclhr.jar mc plan   --instance <dir> --side server --print desc
 java -jar mclhr.jar mc run    --instance <dir> --side server --extra-arg nogui
+java -jar mclhr.jar mc check  --instance <dir> --side server --deep
 java -jar mclhr.jar mc mods   --instance <dir>
 java -jar mclhr.jar mc doctor --instance <dir>
+
+# 驱动
+java -jar mclhr.jar mc drivers --drivers <dir>
+java -jar mclhr.jar mc plan    --instance <dir> --side server --drivers <dir>
 ```
 
-`--store` 可重复，顺序即优先级；`--allow-missing` 跳过缺失库。
+`--store` / `--drivers` 可重复，顺序即优先级；`--allow-missing` 跳过缺失库。
 
-## 清单格式
+## 日志
 
-```json
-{
-  "modules": [
-    {
-      "id": "game",
-      "libraries": [
-        {"group": "com.example", "artifact": "engine", "version": "1.0"},
-        {"group": "com.example", "artifact": "extra", "version": "1.0", "optional": true},
-        {"group": "com.example", "artifact": "native", "version": "1.0",
-         "classifier": "win", "sha1": "..."}
-      ]
-    }
-  ]
-}
+```java
+MclhrLogger log = MclhrLog.get("my-driver");
+log.infof("扫描 {} 个 jar", count);
 ```
 
-兼容顶层 `"libraries": [...]`（视为 `default` 模块）。
+宿主可以接管输出：
 
-## 两种仓布局
+```java
+MclhrLog.setSink((name, level, message, error) -> myLogger.log(level, "[" + name + "] " + message, error));
+```
+
+解析顺序：宿主 sink → SLF4J（反射桥接，Minecraft 环境通常有 log4j-slf4j2-impl）→ stderr。
+
+## 完整性预检
+
+`mc check`（或 `plan` / `run` 默认执行）只做制品级检查：
+
+| 检查 | 行为 |
+| --- | --- |
+| 存在 | classpath / module path / natives 条目必须是文件 |
+| 可读 | 能被 `ZipFile` 打开 |
+| 损坏 | central directory / entry 读取失败（`--deep` 全量读取） |
+| 声明类缺失 | 主类、`META-INF/services/*` 实现类必须在 classpath ∪ module path 中 |
+| 类重复 | 只在 classpath 内部比较；平台分类 jar、`META-INF/versions/*`、module path 不参与 |
+
+**不检查**：依赖、side、能力缺口、mod id 重复、版本范围。
+
+## Java Agent
+
+同一个 jar 同时是 agent：
+
+```bash
+java -jar mclhr.jar mc plan --instance <dir> --side server --print agent --out plan.json
+java -javaagent:mclhr.jar=plan.json -p <modules> --add-modules ALL-MODULE-PATH \
+     cpw.mods.bootstraplauncher.BootstrapLauncher --launchTarget forgeserver nogui
+```
+
+agent 在 `premain` 应用：系统属性、`appendToSystemClassLoaderSearch`、`java.class.path`、
+`Instrumentation.redefineModule`（opens / exports）。
+
+## 仓库布局
 
 扁平（共享库 / 旧 HMCL 缓存迁移）：
 
@@ -104,87 +146,28 @@ java -jar mclhr.jar mc doctor --instance <dir>
 group_artifact_version[-classifier].jar
 ```
 
-例如 `org.openjfx:javafx-base:17.0.13:win` →
-`org_openjfx_javafx-base_17.0.13-win.jar`。
-
 Maven（Minecraft `libraries/`）：
 
 ```
 net/minecraftforge/forge/1.20.1-47.4.29/forge-1.20.1-47.4.29-universal.jar
 ```
 
-`MavenStore` 同时支持按版本 JSON 里的 `downloads.artifact.path` 查找，
-因为个别库（Forge 的 `server-<version>-extra.jar`）路径与坐标推导结果不同。
-
-## Minecraft 扩展
-
-包 `com.hibernet.mclhr.ext.minecraft`，不引入任何 Minecraft 依赖：
-
-| 类 | 职责 |
-| --- | --- |
-| `Rule` / `RuleContext` | Mojang 规则：`os.name/arch/version`、`features`；有 rules 时默认不允许、最后匹配者胜出 |
-| `LibraryEntry` | 库坐标 + `downloads.artifact.path` + `natives` + `extract.exclude` |
-| `VersionMeta` | 版本 JSON 解析与 `inheritsFrom` 合并 |
-| `Placeholders` | `${library_directory}` `${classpath}` `${natives_directory}` 等；缺失项会被记录而不是静默拼错 |
-| `LaunchPlanner` | 版本 JSON → `LaunchPlan`（jvm 参数、主类、程序参数、classpath、模块路径、native 解压计划） |
-| `ArgsFile` | Forge/NeoForge 安装器的 `win_args.txt` / `unix_args.txt` 解析与相对路径绝对化 |
-| `NativeExtractor` | 按 `extract.exclude` 解压 native（防 zip slip） |
-| `ModScanner` / `ModInfo` | 只读解析 `fabric.mod.json`、`mods.toml`、`neoforge.mods.toml`、JarJar metadata |
-| `ConnectorSupport` | 信雅互联（Sinytra Connector）兼容性诊断 |
-
-支持的四代启动契约：原版/Fabric 的 `-cp`、Forge 1.17–1.21 的 `-p` 模块路径、
-Forge 26 的 `-jar shim`、NeoForge 26 的 `-classpath` + `net.neoforged.fml.startup.Server`。
-
-原则：**只解析，不加载**。模组由 Fabric Loader / FML 自己从 `mods/` 扫描，
-mclhr 不会把模组或 JarJar / JiJ 嵌套 jar 塞进 classpath——那会破坏加载器的隔离与版本选择。
-
-## Java Agent
-
-同一个 jar 同时是 agent：
-
-```bash
-# 生成计划
-java -jar mclhr.jar mc plan --instance <dir> --side server --print agent --out plan.json
-
-# 用 agent 应用 classpath / 属性 / opens
-java -javaagent:mclhr.jar=plan.json -p <modules> --add-modules ALL-MODULE-PATH \
-     cpw.mods.bootstraplauncher.BootstrapLauncher --launchTarget forgeserver nogui
-```
-
-agent 在 `premain` 做四件事：
-
-1. `System.setProperty`（`ignoreList`、`libraryDirectory` 等，早于加载器读取）；
-2. `appendToSystemClassLoaderSearch` 追加 jar；
-3. 改写 `java.class.path`（`-DlegacyClassPath` 会折叠进来）；
-4. `Instrumentation.redefineModule` 应用 `--add-opens` / `--add-exports`。
-
-这样启动器不必在命令行上拼几百个参数；Forge 1.20.1 + 信雅互联的实测命令行可以缩到
-`-javaagent` + `-p` + 主类 + 5 个程序参数。
-
-## 其他扩展
-
-`com.hibernet.mclhr.ext.javafx.JavaFxSupport` 提供 JavaFX 解析（共享库仓优先，
-旧 HMCL 缓存回退），并给出三个标准模块的坐标。核心不依赖 JavaFX。
-
 ## 构建
 
 ```powershell
-.\build.ps1 -RunTests     # 需要 JDK 17+
+.\build.ps1 -RunTests     # 需要 JDK 17+；会同时构建 build/drivers/*.jar
 ```
 
 或 Gradle：
 
 ```bash
-./gradlew build
+./gradlew build           # 含 :ld-spi 与 :drivers:fabric
 ```
 
-产物：`build/mclhr.jar`（CLI + Agent 同一个 jar）。
+产物：`build/mclhr.jar`、`build/drivers/mclhr-driver-fabric.jar`。
 
-## 使用方
+## 文档
 
-- FLFHMCL：Agent 通过 `JavaFxSupport` 解析 JavaFX，并在 premain 注册；
-  新增的 `LaunchPlanner` / `MclhrAgent` 用于 Minecraft 启动链路；
-- FLFHMCLauncher：启动器把共享库/JavaFX 放入 `.flfhmcl/libraries`，
-  实例库放在 `<instance>/libraries`（Maven 布局），两者可混排解析。
-
-这些只是使用示例，mclhr 本身独立于它们。
+- [PLAN.md](PLAN.md)：2.0 的驱动架构、总线/预检/隔离语义、里程碑；
+- [DESIGN.md](DESIGN.md)：组件与设计取舍；
+- `../docs/MCLHR-MINECRAFT.md`：Minecraft 四代启动契约与无头验证矩阵。

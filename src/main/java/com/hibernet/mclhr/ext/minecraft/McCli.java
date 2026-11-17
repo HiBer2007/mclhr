@@ -1,6 +1,13 @@
 package com.hibernet.mclhr.ext.minecraft;
 
 import com.hibernet.mclhr.MclhrException;
+import com.hibernet.mclhr.bus.DriverRegistry;
+import com.hibernet.mclhr.check.CheckRequest;
+import com.hibernet.mclhr.check.IntegrityChecker;
+import com.hibernet.mclhr.check.IntegrityReport;
+import com.hibernet.mclhr.ld.DriverException;
+import com.hibernet.mclhr.ld.log.LogLevel;
+import com.hibernet.mclhr.ld.log.MclhrLog;
 
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
@@ -50,11 +57,16 @@ public final class McCli {
             System.err.println("mclhr mc: " + e.getMessage());
             return 2;
         }
+        if (options.verbose) {
+            MclhrLog.setLevel(LogLevel.DEBUG);
+        }
         try {
             return switch (command) {
                 case "info" -> info(options);
                 case "plan" -> plan(options);
                 case "run" -> run(options);
+                case "check" -> check(options);
+                case "drivers" -> drivers(options);
                 case "mods" -> mods(options);
                 case "doctor" -> doctor(options);
                 case "version" -> {
@@ -91,7 +103,7 @@ public final class McCli {
     }
 
     private static int plan(Options options) throws McException {
-        LaunchPlanner planner = new LaunchPlanner(options.instance());
+        LaunchPlanner planner = planner(options);
         LaunchRequest request = request(options);
 
         PlanResult result = planner.planDetailed(request);
@@ -132,7 +144,7 @@ public final class McCli {
      * 自动化测试。</p>
      */
     private static int run(Options options) throws McException {
-        LaunchPlanner planner = new LaunchPlanner(options.instance());
+        LaunchPlanner planner = planner(options);
         PlanResult result = planner.planDetailed(request(options));
         for (String warning : result.warnings()) {
             System.err.println("[warn] " + warning);
@@ -313,7 +325,54 @@ public final class McCli {
         }
         options.extraJvm.forEach(request::addJvmArg);
         options.extraProgram.forEach(request::addProgramArg);
+        options.modDirectories.forEach(request::addModDirectory);
+        request.checkIntegrity(!options.noCheck).deepCheck(options.deepCheck);
         return request;
+    }
+
+    private static LaunchPlanner planner(Options options) throws McException {
+        DriverRegistry registry = options.driverDirectories.isEmpty() ? null : registry(options);
+        return registry == null
+                ? new LaunchPlanner(options.instance())
+                : new LaunchPlanner(options.instance(), registry);
+    }
+
+    private static DriverRegistry registry(Options options) throws McException {
+        try {
+            return DriverRegistry.load(options.driverDirectories);
+        } catch (DriverException e) {
+            throw new McException("驱动加载失败: " + e.getMessage(), e);
+        }
+    }
+
+    private static int check(Options options) throws McException {
+        LaunchPlanner planner = planner(options);
+        PlanResult result = planner.planDetailed(request(options).checkIntegrity(false));
+        for (String warning : result.warnings()) {
+            System.err.println("[warn] " + warning);
+        }
+        LaunchPlan plan = result.plan();
+        IntegrityReport report = IntegrityChecker.check(new CheckRequest(
+                plan.classpath(), plan.modulePath(),
+                plan.natives().stream().map(NativeExtraction::jar).toList(),
+                plan.mainClass(), List.of(), options.deepCheck));
+        System.out.print(report.describe());
+        return report.ok() ? 0 : 1;
+    }
+
+    private static int drivers(Options options) throws McException {
+        DriverRegistry registry = registry(options);
+        if (registry.drivers().isEmpty()) {
+            System.out.println("没有加载任何驱动（使用 --drivers <dir> 指定驱动目录）");
+            return 0;
+        }
+        System.out.printf("%-16s %-10s %-10s %-28s %s%n", "ID", "VERSION", "PRIORITY", "JAR", "NAME");
+        for (DriverRegistry.DriverInfo info : registry.drivers()) {
+            System.out.printf("%-16s %-10s %-10s %-28s %s%n",
+                    info.id(), info.version(), info.priority(), info.jar(), info.name());
+        }
+        System.out.println("处理器总数: " + registry.handlerCount());
+        return 0;
     }
 
     private static String toJson(LaunchPlan plan, Path java) {
@@ -394,11 +453,17 @@ public final class McCli {
                                   [--print command|argfile|bat|desc|json|agent] [--out <file>]
                                   [--java <exe>] [--game-dir <dir>] [--natives <dir>]
                                   [--platform windows|linux|osx] [--verbose]
+                                  [--drivers <dir> ...] [--mod-dir <dir> ...]
+                                  [--no-check] [--deep]
                                   [--extra-jvm <arg> ...] [--extra-arg <arg> ...]
                                   [--feature <name>=<true|false> ...] [--placeholder <k>=<v> ...]
                   mclhr mc run    --instance <dir> [--version <id>] [--side client|server]
                                   [--java <exe>] [--extra-arg <arg> ...] [--stop-on <text> ...]
-                                  [--timeout <seconds>] [--no-stop] [--agent <mclhr.jar>] [--verbose]
+                                  [--timeout <seconds>] [--no-stop] [--agent <mclhr.jar>]
+                                  [--drivers <dir> ...] [--no-check] [--deep] [--verbose]
+                  mclhr mc check  --instance <dir> [--version <id>] [--side client|server]
+                                  [--drivers <dir> ...] [--deep]
+                  mclhr mc drivers --drivers <dir> ...
                   mclhr mc mods   --instance <dir> [--mods <dir>]
                   mclhr mc doctor --instance <dir> [--mods <dir>]
                 """);
@@ -422,6 +487,10 @@ public final class McCli {
         private final List<String> extraProgram = new ArrayList<>();
         private final List<String> features = new ArrayList<>();
         private final List<String> placeholders = new ArrayList<>();
+        private final List<Path> driverDirectories = new ArrayList<>();
+        private final List<Path> modDirectories = new ArrayList<>();
+        private boolean noCheck;
+        private boolean deepCheck;
         private final List<String> stopOn = new ArrayList<>(List.of("Done ("));
         private int timeoutSeconds = 180;
         private boolean noStop;
@@ -440,6 +509,10 @@ public final class McCli {
                     case "--java" -> java = Path.of(value(args, ++i, arg));
                     case "--out" -> out = Path.of(value(args, ++i, arg));
                     case "--agent" -> agent = Path.of(value(args, ++i, arg));
+                    case "--drivers" -> driverDirectories.add(Path.of(value(args, ++i, arg)));
+                    case "--mod-dir" -> modDirectories.add(Path.of(value(args, ++i, arg)));
+                    case "--no-check" -> noCheck = true;
+                    case "--deep" -> deepCheck = true;
                     case "--verbose" -> verbose = true;
                     case "--platform" -> platform = value(args, ++i, arg).toLowerCase(Locale.ROOT);
                     case "--print" -> printMode = value(args, ++i, arg).toLowerCase(Locale.ROOT);

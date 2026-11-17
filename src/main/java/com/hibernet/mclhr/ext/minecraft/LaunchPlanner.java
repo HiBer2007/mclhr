@@ -4,6 +4,19 @@ import com.hibernet.mclhr.MclhrException;
 import com.hibernet.mclhr.MclhrLibrary;
 import com.hibernet.mclhr.MclhrResolver;
 import com.hibernet.mclhr.MclhrStore;
+import com.hibernet.mclhr.bus.DriverRegistry;
+import com.hibernet.mclhr.check.CheckRequest;
+import com.hibernet.mclhr.check.IntegrityChecker;
+import com.hibernet.mclhr.check.IntegrityReport;
+import com.hibernet.mclhr.ld.DriverException;
+import com.hibernet.mclhr.ld.bus.ComposeLaunch;
+import com.hibernet.mclhr.ld.data.ArtifactRef;
+import com.hibernet.mclhr.ld.data.DriverContext;
+import com.hibernet.mclhr.ld.data.LaunchDraft;
+import com.hibernet.mclhr.ld.data.LaunchInput;
+import com.hibernet.mclhr.ld.data.Side;
+import com.hibernet.mclhr.ld.log.MclhrLog;
+import com.hibernet.mclhr.ld.log.MclhrLogger;
 
 import java.io.IOException;
 import java.nio.file.Files;
@@ -31,18 +44,26 @@ import java.util.stream.Stream;
  * 复用 mclhr 的多 store、SHA-1 校验与错误信息。</p>
  */
 public final class LaunchPlanner {
+    private static final MclhrLogger LOG = MclhrLog.get(LaunchPlanner.class);
+
     private final Path instanceRoot;
     private final Path versionsDirectory;
     private final Path librariesDirectory;
     private final DirectoryVersionProvider versions;
     private final MclhrResolver resolver;
+    private final DriverRegistry drivers;
 
     public LaunchPlanner(Path instanceRoot) {
+        this(instanceRoot, null);
+    }
+
+    public LaunchPlanner(Path instanceRoot, DriverRegistry drivers) {
         this.instanceRoot = instanceRoot.toAbsolutePath().normalize();
         this.versionsDirectory = this.instanceRoot.resolve("versions");
         this.librariesDirectory = this.instanceRoot.resolve("libraries");
         this.versions = new DirectoryVersionProvider(this.versionsDirectory);
         this.resolver = new MclhrResolver(List.of(MclhrStore.maven(this.librariesDirectory)), true);
+        this.drivers = drivers;
     }
 
     public Path instanceRoot() {
@@ -67,6 +88,9 @@ public final class LaunchPlanner {
         LaunchPlan plan = normalized.side() == LaunchRequest.Side.SERVER
                 ? planServer(normalized, warnings)
                 : planClient(normalized, warnings);
+        if (normalized.checkIntegrity()) {
+            verifyIntegrity(plan, normalized);
+        }
         return new PlanResult(plan, warnings);
     }
 
@@ -102,10 +126,21 @@ public final class LaunchPlanner {
         }
 
         collectLibraries(meta, context, classpath, natives, nativesDirectory);
+        LaunchDraft draft = compose(meta, request, null);
+        if (draft != null) {
+            applyArtifacts(draft, classpath);
+            warnings.addAll(draft.notes());
+        }
         placeholders.with("classpath", join(classpath));
 
         List<String> jvmArgs = new ArrayList<>(request.extraJvmArgs());
+        if (draft != null) {
+            jvmArgs.addAll(draft.extraJvmArgs());
+        }
         jvmArgs.addAll(ArgEntry.expandAll(meta.jvmArgs(), context, placeholders));
+        if (draft != null) {
+            applyProperties(draft, jvmArgs);
+        }
         applyClasspath(jvmArgs, classpath);
         if (!natives.isEmpty() && !hasProperty(jvmArgs, "-Djava.library.path=")) {
             jvmArgs.add("-Djava.library.path=" + nativesDirectory);
@@ -125,13 +160,22 @@ public final class LaunchPlanner {
             }
             programArgs = expanded;
         }
+        if (draft != null) {
+            programArgs.addAll(draft.extraProgramArgs());
+        }
         programArgs.addAll(request.extraProgramArgs());
 
         addUnresolvedWarnings(placeholders, warnings);
-        warnings.add("loader=" + kind + "，classpath=" + classpath.size() + " 项");
+        warnings.add("loader=" + kind + "，classpath=" + classpath.size() + " 项"
+                + (draft == null ? "" : "，drivers=" + drafts(draft)));
 
-        String mainClass = request.mainClassOverride() != null
-                ? request.mainClassOverride() : meta.mainClass();
+        String mainClass = request.mainClassOverride();
+        if (mainClass == null && draft != null) {
+            mainClass = draft.mainClass();
+        }
+        if (mainClass == null) {
+            mainClass = meta.mainClass();
+        }
         if (mainClass == null) {
             throw new McException("版本 " + meta.id() + " 没有 mainClass");
         }
@@ -184,23 +228,44 @@ public final class LaunchPlanner {
         addUnique(classpath, serverJar);
         collectLibraries(meta, context, classpath, new ArrayList<>(), nativesDirectory(request, meta.id()), false);
 
-        Path intermediary = resolveOptional("net.fabricmc", "intermediary", meta.gameVersion());
-        if (intermediary != null) {
-            addUnique(classpath, intermediary);
+        LaunchDraft draft = compose(meta, request, serverJar);
+        if (draft != null) {
+            applyArtifacts(draft, classpath);
+            warnings.addAll(draft.notes());
         } else {
-            warnings.add("未找到 net.fabricmc:intermediary:" + meta.gameVersion() + "（部分版本可缺省）");
+            Path intermediary = resolveOptional("net.fabricmc", "intermediary", meta.gameVersion());
+            if (intermediary != null) {
+                addUnique(classpath, intermediary);
+            } else {
+                warnings.add("未找到 net.fabricmc:intermediary:" + meta.gameVersion() + "（部分版本可缺省）");
+            }
         }
         placeholders.with("classpath", join(classpath));
 
         List<String> jvmArgs = new ArrayList<>(request.extraJvmArgs());
+        if (draft != null) {
+            jvmArgs.addAll(draft.extraJvmArgs());
+        }
         jvmArgs.add("-Dfabric.gameJarPath=" + serverJar);
         jvmArgs.addAll(ArgEntry.expandAll(meta.jvmArgs(), context, placeholders));
+        if (draft != null) {
+            applyProperties(draft, jvmArgs);
+        }
         applyClasspath(jvmArgs, classpath);
 
-        String mainClass = request.mainClassOverride() != null
-                ? request.mainClassOverride()
-                : "net.fabricmc.loader.impl.launch.knot.KnotServer";
-        return new LaunchPlan(jvmArgs, mainClass, request.extraProgramArgs(), instanceRoot,
+        String mainClass = request.mainClassOverride();
+        if (mainClass == null && draft != null) {
+            mainClass = draft.mainClass();
+        }
+        if (mainClass == null) {
+            mainClass = "net.fabricmc.loader.impl.launch.knot.KnotServer";
+        }
+        List<String> programArgs = new ArrayList<>();
+        if (draft != null) {
+            programArgs.addAll(draft.extraProgramArgs());
+        }
+        programArgs.addAll(request.extraProgramArgs());
+        return new LaunchPlan(jvmArgs, mainClass, programArgs, instanceRoot,
                 classpath, List.of(), List.of());
     }
 
@@ -365,8 +430,83 @@ public final class LaunchPlanner {
         return candidates.get(candidates.size() - 1);
     }
 
-    private Path resolveOptional(String group, String artifact, String version) {
-        if (version == null || version.isBlank()) {
+    // ------------------------------------------------------------------
+    // 驱动
+    // ------------------------------------------------------------------
+
+    /** 调用驱动组合启动草稿；没有驱动或没有处理器时返回 null（走内置 fallback）。 */
+    private LaunchDraft compose(VersionMeta meta, LaunchRequest request, Path serverJar)
+            throws McException {
+        if (drivers == null || !drivers.bus().handles(ComposeLaunch.class)) {
+            return null;
+        }
+        LaunchInput.Builder input = LaunchInput.builder()
+                .instanceRoot(instanceRoot)
+                .gameDir(request.gameDir() == null ? instanceRoot : request.gameDir())
+                .librariesDirectory(librariesDirectory)
+                .versionsDirectory(versionsDirectory)
+                .versionId(meta.id())
+                .gameVersion(meta.gameVersion())
+                .mainClass(meta.mainClass())
+                .platform(request.platform())
+                .side(request.side() == LaunchRequest.Side.SERVER ? Side.SERVER : Side.CLIENT)
+                .javaMajor(meta.javaMajor())
+                .serverJar(serverJar);
+        for (LibraryEntry library : meta.libraries()) {
+            input.artifact(new ArtifactRef(library.group(), library.artifact(), library.version(),
+                    library.classifier(), null, false));
+        }
+        for (Path directory : request.modDirectories()) {
+            input.modDirectory(directory);
+        }
+        DriverContext context = new DriverContext(input.build(), MclhrLog.get("drivers"));
+        try {
+            LaunchDraft draft = drivers.bus().dispatch(ComposeLaunch.INSTANCE, context);
+            LOG.debugf("驱动组合完成：main={} artifacts={} properties={}",
+                    draft.mainClass(), draft.artifacts().size(), draft.properties().size());
+            return draft;
+        } catch (DriverException e) {
+            throw new McException("驱动组合启动计划失败: " + e.getMessage(), e);
+        }
+    }
+
+    private void applyArtifacts(LaunchDraft draft, List<Path> classpath) throws McException {
+        for (ArtifactRef ref : draft.artifacts()) {
+            MclhrLibrary library = new MclhrLibrary(ref.group(), ref.artifact(), ref.version(),
+                    ref.classifier(), null, ref.optional());
+            try {
+                Path jar = resolver.resolve(library, ref.relativePath());
+                if (jar != null) {
+                    addUnique(classpath, jar);
+                    LOG.debugf("驱动补充库: {}", jar.getFileName());
+                } else {
+                    LOG.debugf("驱动补充库缺失（optional）: {}", ref.coordinate());
+                }
+            } catch (MclhrException e) {
+                throw new McException("驱动补充库解析失败 " + ref.coordinate() + ": " + e.getMessage(), e);
+            }
+        }
+    }
+
+    private static void applyProperties(LaunchDraft draft, List<String> jvmArgs) {
+        draft.properties().forEach((key, value) -> jvmArgs.add("-D" + key + "=" + value));
+    }
+
+    private static String drafts(LaunchDraft draft) {
+        return draft.notes().isEmpty() ? "driver" : String.join("; ", draft.notes());
+    }
+
+    private void verifyIntegrity(LaunchPlan plan, LaunchRequest request) throws McException {
+        CheckRequest check = new CheckRequest(plan.classpath(), plan.modulePath(),
+                plan.natives().stream().map(NativeExtraction::jar).toList(),
+                plan.mainClass(), List.of(), request.deepCheck());
+        IntegrityReport report = IntegrityChecker.check(check);
+        if (!report.ok()) {
+            throw new McException("启动前完整性检查失败：\n" + report.describe());
+        }
+    }
+
+    private Path resolveOptional(String group, String artifact, String version) {        if (version == null || version.isBlank()) {
             return null;
         }
         MclhrLibrary library = new MclhrLibrary(group, artifact, version, null, null, true);

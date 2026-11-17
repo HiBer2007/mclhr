@@ -2,6 +2,8 @@ package com.hibernet.mclhr.ext.minecraft;
 
 import com.hibernet.mclhr.Json;
 import com.hibernet.mclhr.MclhrException;
+import com.hibernet.mclhr.ld.log.MclhrLog;
+import com.hibernet.mclhr.ld.log.MclhrLogger;
 
 import java.io.IOException;
 import java.io.InputStream;
@@ -27,6 +29,8 @@ import java.util.zip.ZipFile;
  * {@code fabric.mod.json} 里的 {@code jars}（Fabric JiJ）。</p>
  */
 public final class ModScanner {
+    private static final MclhrLogger LOG = MclhrLog.get(ModScanner.class);
+
     private ModScanner() {
     }
 
@@ -45,8 +49,10 @@ public final class ModScanner {
             throw new McException("扫描 mods/ 失败: " + modsDirectory, e);
         }
         for (Path jar : jars) {
+            LOG.debugf("[mods] 扫描 {}", jar.getFileName());
             mods.add(read(jar));
         }
+        LOG.infof("mods 扫描完成：{} 个 jar（{}）", mods.size(), modsDirectory);
         return mods;
     }
 
@@ -137,6 +143,8 @@ public final class ModScanner {
             if (name == null && connector) {
                 name = "Sinytra Connector";
             }
+            LOG.debugf("[mods] {} -> kind={} id={} version={} nested={}",
+                    jar.getFileName(), kind, id, version, nested.size());
 
             return new ModInfo(jar, kind, id, version, name, loaderVersion, provides,
                     nested, jarJar, manifest, entrypoints, connector, forgified, fabricApi,

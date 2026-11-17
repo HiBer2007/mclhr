@@ -2,82 +2,96 @@
 
 ## 定位
 
-通用、无框架依赖的 JVM 库解析运行时：
+mclhr 只负责「拼接」：决定加载器的输入是什么，并保证输入完整、可读、不重复。
 
 ```
-坐标 (group:artifact:version[:classifier])  +  多个 store  →  jar 路径 / classpath
+坐标 / 版本 JSON / 安装器 args  +  多个 store  →  启动模型（classpath / module path / JVM 环境）
+                                                →  完整性预检
+                                                →  加载器执行（驱动适配）
 ```
 
-不负责：下载、版本约束求解、Mixin、模块热加载。这些由使用方组合。
+不负责：加载器内部的类加载、依赖求解、remap、mixin、单 mod 补丁。这些由加载器自己完成。
+
+## 分层
+
+```
+mclhr-ld-spi     驱动契约（Driver）、操作总线接口（MclhrBus / Operation）、DTO、日志 API
+      ▲
+      │ 只依赖 ld-spi
+mclhr-driver-*   每个加载器家族一个独立 jar（fabric / forge / neoforge …）
+      │
+mclhr (core)     总线实现、驱动注册与隔离、完整性检查、ext.minecraft、agent、CLI
+```
 
 ## 组件
 
 | 类 | 职责 |
 |----|------|
 | `MclhrLibrary` | 坐标 → 扁平文件名 / Maven 路径；`parse(...)` 支持字符串传参 |
-| `MclhrModule` | 清单中的模块（id + 库列表 + optional） |
-| `MclhrManifest` | 解析 `mclhr.json`；兼容顶层 `libraries` |
+| `MclhrModule` / `MclhrManifest` | `mclhr.json`（modules / libraries，sha1、optional） |
 | `MclhrStore` | 库查找 SPI（`FlatStore` / `MavenStore`，可自定义） |
 | `MclhrResolver` | 按 store 优先级查找、SHA-1 校验、缺失策略 |
-| `Mclhr` | 门面：Builder、`resolveCoordinates` / `resolveManifest` / `classpath` |
-| `MclhrRuntime` | 兼容旧调用方的静态入口（deprecated） |
-| `ext.javafx.JavaFxSupport` | 可选扩展：JavaFX 解析 + 旧 HMCL 缓存回退 |
-| `ext.minecraft.*` | Minecraft 扩展：版本 JSON、args 文件、启动计划、模组扫描、信连诊断 |
-| `agent.MclhrAgent` | `-javaagent` 入口：应用 classpath / 属性 / JPMS opens、exports |
-| `MclhrCli` / `ext.minecraft.McCli` | 命令行：resolve / classpath / javafx / mc |
+| `Mclhr` | 门面：Builder、resolve、classpath |
+| `ext.javafx.JavaFxSupport` | JavaFX 解析（共享库仓优先，旧 HMCL 缓存回退） |
+| `ext.minecraft.*` | 版本 JSON、args 文件、启动计划、模组扫描、JarJar/JiJ 读取 |
+| `bus.DefaultMclhrBus` | 类型化操作总线：按 `(priority, owner)` 执行处理器 |
+| `bus.DriverRegistry` | 扫描驱动目录、隔离加载、挂载、失败归因 |
+| `bus.DriverClassLoader` | child-first；父加载器只放行 `com.hibernet.mclhr.ld.*` 与 JDK |
+| `check.IntegrityChecker` | 制品完整性：存在 / 可读 / 损坏 / 声明类 / 类重复 |
+| `agent.MclhrAgent` | `-javaagent`：classpath、属性、JPMS opens/exports |
+| `MclhrCli` / `ext.minecraft.McCli` | 命令行 |
 
-## 查找与优先级
+## 总线语义
 
-```
-store[0]（实例私有） → store[1]（组） → store[N]（全局）
-```
+- `Operation<R>`：core 定义（`id()` + `newResult()`）；v0 是 `ComposeLaunch`。
+- `OperationHandler<R>`：驱动实现，签名 `handle(DriverContext, R)`。
+- `subscribe(OperationType, priority, handler)`：驱动在 `mount` 时注册。
+- `dispatch`：按 `(priority, driverId)` 排序，共享结果对象；返回合并结果。
+- 驱动只能贡献或抛 `DriverException`；不能 veto / 替换流程 / 跳过其他驱动。
+- 失败默认 fail-fast，异常携带 `driverId + operationId`。
 
-- 第一个存在的文件即命中；
-- `sha1` 非空时校验失败直接抛异常；
-- `optional=true` 或 `--allow-missing` 时跳过缺失。
+## 驱动隔离
 
-两种布局：
+- 每个驱动一个 `URLClassLoader`（child-first）。
+- 父加载器只放行 `com.hibernet.mclhr.ld.`、`java/javax/jdk/sun/com.sun/org.w3c/org.xml/org.ietf`。
+- 驱动之间不共享静态状态；贡献对象必须是 ld-spi 中的类型。
+- `DriverDescriptor.apiVersion` 必须等于 `Ld.API_VERSION`。
+- 发现：`-Dmclhr.drivers` / `<instance>/.mclhr/drivers` / `<mclhr-home>/drivers`，
+  通过 `META-INF/services/com.hibernet.mclhr.ld.Driver` 注册。
 
-- `FlatStore`：`group_artifact_version[-classifier].jar`（共享库、Lunar ichor 风格）；
-- `MavenStore`：`group/path/artifact/version/artifact-version[-classifier].jar`
-  （Minecraft `libraries/`），并支持版本 JSON 的 `downloads.artifact.path` 优先。
+## 完整性预检
 
-## 设计选择
+只比较「同一系统类加载器可见集合」：
 
-1. **布局可插拔**：启动器可能同时有「扁平共享库」和「Maven 实例库」，
-   store SPI 让二者按优先级共存，而不是逼迫上游统一布局。
-2. **核心/扩展分离**：JavaFX、Minecraft 属于使用方领域，放 `ext` 包，核心不引入依赖。
-3. **只解析不加载**：classpath 如何注入（`Instrumentation`、自定义 ClassLoader、命令行）
-   由宿主决定，mclhr 不绑死加载策略。
-4. **坐标传参**：命令行与 API 都支持直接传坐标，适合脚本化启动器。
-5. **不碰嵌套 jar**：JarJar / Fabric JiJ 的嵌套 jar 由加载器在运行时解析；
-   mclhr 只读元数据（`ModScanner`），不摊平、不改名。
-6. **agent 作为「补齐层」**：有些加载器在 `main` 之前就读 `java.class.path`、
-   系统属性和 JPMS 开放规则；agent 可以在 premain 原子地应用这些，
-   避免启动器在命令行上拼几百个参数。
+- classpath 内部：同名 `.class` 出现两次 → ERROR；
+- module path：只做存在 / 可读 / 声明类索引，**不参与**类重复比较；
+- 平台分类 jar（`-linux-*`、`-windows-*`、`-aarch_64` 等）、`META-INF/versions/**`、
+  `module-info.class`、natives 一律排除；
+- 声明类（主类、服务实现）在 classpath ∪ module path 中查找；服务实现缺失只告警
+  （加载器常把 CLI 专用 provider 放在未安装依赖里）。
 
-## 与 ichor 的差异
+不做依赖求解、side、能力缺口、mod id 重复。
 
-- ichor 是 Lunar 闭源的类加载/模块运行时，含 Mixin 分层与类烘焙；
-- mclhr 是开源、通用的「库解析 + classpath」层，可与任意加载器组合。
+## 日志
 
-## Minecraft 契约（见 docs/MCLHR-MINECRAFT.md）
+- `MclhrLog.get(...)` 返回 `MclhrLogger`，支持 SLF4J 风格 `{}` 占位符。
+- 解析顺序：宿主 `setSink` → SLF4J（反射桥接）→ stderr。
+- 级别：`-Dmclhr.log.level=TRACE|DEBUG|INFO|WARN|ERROR|OFF`，默认 INFO。
+- 扫描 / 加载路径全程输出（DEBUG 逐项、INFO 汇总），不允许「既不报错也不输出」。
 
-四代启动方式：
+## 设计取舍
 
-| 形态 | 关键点 |
-| --- | --- |
-| 原版 / Fabric | `-cp` + 主类；版本 JSON 自带 `-cp ${classpath}`，必须替换 |
-| Forge 1.17–1.21 | 安装器 args 文件：`-p` 模块路径、`-DlegacyClassPath`、`-DignoreList`、`-DlibraryDirectory` |
-| Forge 26 | `-jar forge-<ver>-shim.jar` |
-| NeoForge 26 | `-classpath` + `net.neoforged.fml.startup.Server` |
+1. **布局可插拔**：扁平共享仓与 Maven 实例仓按优先级共存。
+2. **核心/扩展/驱动三层**：核心不含加载器知识；驱动是独立 jar，可独立发布。
+3. **只解析不加载**：classpath 注入方式由宿主决定。
+4. **不碰嵌套 jar**：JarJar / JiJ 由加载器运行时解析，mclhr 只读元数据。
+5. **驱动窄接口**：只有「贡献 + 抛错」，没有 `launch()` / `RuntimeHook`。
+6. **预检只做制品**：语义判断留给加载器。
 
 ## 后续
 
-- [ ] store 索引缓存（避免每次全目录扫描）
-- [ ] 并行 SHA-1 校验
-- [ ] 版本约束 / 冲突检测
-- [ ] `mclhr.json` 的 schema 校验与错误定位
-- [ ] 可选下载器接口（缺失库补全）
-- [ ] `McCli plan` 输出 launch4j / systemd 等更多宿主格式
-- [ ] JarJar 版本范围与实际嵌套 jar 的一致性检查（只报告，不介入）
+- [ ] forge / neoforge 驱动迁移，内置 `LoaderKind` fallback 退役
+- [ ] `ApplyJvm` 操作：agent 相位也走驱动
+- [ ] mod 目录 catalog（source / layer / 物化视图）与驱动 `modDirectories` 打通
+- [ ] 驱动签名与 `mc drivers verify`
+- [ ] store 索引缓存、并行 SHA-1

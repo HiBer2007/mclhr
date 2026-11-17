@@ -3,7 +3,11 @@ plugins {
 }
 
 group = "com.hibernet"
-version = "0.3.0"
+version = "2.0.0"
+
+dependencies {
+    implementation(project(":ld-spi"))
+}
 
 java {
     sourceCompatibility = JavaVersion.VERSION_17
@@ -17,6 +21,13 @@ tasks.withType<JavaCompile>().configureEach {
 }
 
 tasks.jar {
+    // 内嵌 ld-spi：保证 -javaagent:mclhr.jar 单文件可用（驱动只依赖父加载器提供的契约类）
+    dependsOn(":ld-spi:jar")
+    from({
+        configurations.runtimeClasspath.get()
+            .filter { it.name.startsWith("mclhr-ld-spi") }
+            .map { zipTree(it) }
+    })
     manifest {
         attributes(
             "Implementation-Title" to "mclhr",
@@ -29,4 +40,14 @@ tasks.jar {
             "Can-Retransform-Classes" to "true",
         )
     }
+}
+
+tasks.register("buildDrivers") {
+    group = "build"
+    description = "构建全部加载器驱动（独立 jar）"
+    dependsOn(":drivers:fabric:jar")
+}
+
+tasks.named("build") {
+    dependsOn("buildDrivers")
 }

@@ -106,7 +106,7 @@ public final class McSelfTest {
                 "加载器识别错误");
 
         LaunchRequest request = new LaunchRequest()
-                .versionId("1.20.1-forge-47.4.29")
+                .versionId("1.20.1-forge-47.4.29").checkIntegrity(false)
                 .gameDir(instance)
                 .platform("windows")
                 .placeholder("auth_player_name", "Tester")
@@ -144,7 +144,7 @@ public final class McSelfTest {
 
         // macOS：规则生效 + 没有 windows native
         PlanResult mac = planner.planDetailed(new LaunchRequest()
-                .versionId("1.20.1-forge-47.4.29").platform("osx"));
+                .versionId("1.20.1-forge-47.4.29").checkIntegrity(false).platform("osx"));
         check(mac.plan().classpath().stream().anyMatch(path -> path.getFileName().toString().equals("maconly-1.0.jar")),
                 "macOS 计划应包含 osx 限定库");
         check(mac.plan().natives().isEmpty(), "macOS 计划不应有 Windows native");
