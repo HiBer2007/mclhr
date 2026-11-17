@@ -11,25 +11,27 @@ import java.util.List;
 
 /** 在多个 store 中解析库坐标（线程安全，可复用）。 */
 public final class MclhrResolver {
-    private final List<Path> stores;
+    private final List<MclhrStore> stores;
     private final boolean failOnMissing;
 
     /**
-     * @param stores       按优先级排列的库目录
+     * @param stores        按优先级排列的库仓
      * @param failOnMissing 缺失（且非 optional）时是否抛异常
      */
-    public MclhrResolver(List<Path> stores, boolean failOnMissing) {
-        List<Path> copy = new ArrayList<>();
-        for (Path store : stores) {
-            if (store != null) {
-                copy.add(store);
+    public MclhrResolver(List<MclhrStore> stores, boolean failOnMissing) {
+        List<MclhrStore> copy = new ArrayList<>();
+        if (stores != null) {
+            for (MclhrStore store : stores) {
+                if (store != null) {
+                    copy.add(store);
+                }
             }
         }
         this.stores = List.copyOf(copy);
         this.failOnMissing = failOnMissing;
     }
 
-    public List<Path> stores() {
+    public List<MclhrStore> stores() {
         return stores;
     }
 
@@ -47,7 +49,25 @@ public final class MclhrResolver {
             return null;
         }
         throw new MclhrException("找不到库 " + library.coordinate()
-                + "（文件名 " + library.fileName() + "，stores=" + stores + "）");
+                + "（文件名 " + library.fileName() + "，stores=" + describeStores() + "）");
+    }
+
+    /**
+     * 按 Maven 相对路径解析，找不到时退回坐标查找。
+     *
+     * <p>Minecraft 版本 JSON 的 {@code downloads.artifact.path} 优先。</p>
+     */
+    public Path resolve(MclhrLibrary library, String relativePath) throws MclhrException {
+        if (relativePath != null && !relativePath.isBlank()) {
+            for (MclhrStore store : stores) {
+                Path candidate = store.findPath(relativePath);
+                if (candidate != null) {
+                    verify(library, candidate);
+                    return candidate;
+                }
+            }
+        }
+        return resolve(library);
     }
 
     /** 按顺序解析；缺失且允许跳过时忽略。 */
@@ -63,22 +83,32 @@ public final class MclhrResolver {
     }
 
     private Path find(MclhrLibrary library) throws MclhrException {
-        String fileName = library.fileName();
-        for (Path store : stores) {
-            Path candidate = store.resolve(fileName);
-            if (!Files.isRegularFile(candidate)) {
-                continue;
+        for (MclhrStore store : stores) {
+            Path candidate = store.find(library);
+            if (candidate != null) {
+                verify(library, candidate);
+                return candidate;
             }
-            if (library.sha1() != null && !library.sha1().isBlank()) {
-                String actual = sha1(candidate);
-                if (!actual.equalsIgnoreCase(library.sha1())) {
-                    throw new MclhrException("SHA-1 不匹配: " + candidate
-                            + "（期望 " + library.sha1() + "，实际 " + actual + "）");
-                }
-            }
-            return candidate;
         }
         return null;
+    }
+
+    private void verify(MclhrLibrary library, Path candidate) throws MclhrException {
+        if (library.sha1() != null && !library.sha1().isBlank()) {
+            String actual = sha1(candidate);
+            if (!actual.equalsIgnoreCase(library.sha1())) {
+                throw new MclhrException("SHA-1 不匹配: " + candidate
+                        + "（期望 " + library.sha1() + "，实际 " + actual + "）");
+            }
+        }
+    }
+
+    private String describeStores() {
+        List<String> descriptions = new ArrayList<>(stores.size());
+        for (MclhrStore store : stores) {
+            descriptions.add(store.describe());
+        }
+        return descriptions.toString();
     }
 
     public static String sha1(Path file) throws MclhrException {

@@ -37,9 +37,19 @@ if ($RunTests) {
     if ($LASTEXITCODE -ne 0) { throw "self-test failed" }
     & $java -cp "$classes;$testClasses" com.hibernet.mclhr.LoaderSelfTest
     if ($LASTEXITCODE -ne 0) { throw "loader self-test failed" }
+    & $java -cp "$classes;$testClasses" com.hibernet.mclhr.ext.minecraft.McSelfTest
+    if ($LASTEXITCODE -ne 0) { throw "mc self-test failed" }
 }
 
-& $jar --create --file (Join-Path $out "mclhr.jar") --main-class com.hibernet.mclhr.MclhrCli -C $classes .
+$manifest = Join-Path $out "MANIFEST.MF"
+Set-Content -Path $manifest -Encoding ASCII -Value @(
+    "Main-Class: com.hibernet.mclhr.MclhrCli",
+    "Premain-Class: com.hibernet.mclhr.agent.MclhrAgent",
+    "Agent-Class: com.hibernet.mclhr.agent.MclhrAgent",
+    "Can-Redefine-Modules: true",
+    "Can-Retransform-Classes: true"
+)
+& $jar --create --file (Join-Path $out "mclhr.jar") --manifest $manifest -C $classes .
 if ($LASTEXITCODE -ne 0) { throw "jar failed" }
 
 Write-Host "built: $(Join-Path $out 'mclhr.jar')"

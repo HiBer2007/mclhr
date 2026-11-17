@@ -9,7 +9,7 @@ import java.util.List;
 
 /** 命令行入口：解析清单或 JavaFX 库，输出路径（每行一个 / classpath 一行）。 */
 public final class MclhrCli {
-    private static final String VERSION = "0.2.0";
+    private static final String VERSION = "0.3.0";
 
     private MclhrCli() {
     }
@@ -30,6 +30,10 @@ public final class MclhrCli {
         }
 
         String command = args[0];
+        if ("mc".equals(command)) {
+            return com.hibernet.mclhr.ext.minecraft.McCli.run(
+                    java.util.Arrays.copyOfRange(args, 1, args.length));
+        }
         List<Path> stores = new ArrayList<>();
         List<String> coordinates = new ArrayList<>();
         Path manifestFile = null;
@@ -123,6 +127,7 @@ public final class MclhrCli {
                   java -jar mclhr.jar resolve   [--manifest <mclhr.json>] [--library <group:artifact:version[:classifier]> ...] --store <dir> [--store ...] [--allow-missing]
                   java -jar mclhr.jar classpath [--manifest <mclhr.json>] [--library <coord> ...] --store <dir> [--store ...]
                   java -jar mclhr.jar javafx    --store <dir> [--hmcl-home <dir>]
+                  java -jar mclhr.jar mc        info|plan|mods|doctor ...（Minecraft 兼容层）
                   java -jar mclhr.jar version
                 """);
     }

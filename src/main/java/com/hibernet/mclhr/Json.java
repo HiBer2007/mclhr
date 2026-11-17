@@ -5,8 +5,14 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 
-/** 极简 JSON 解析器（mclhr 清单只需要对象/数组/字符串/数字/布尔）。 */
-final class Json {
+/**
+ * 极简 JSON 解析/序列化器（mclhr 清单与 Minecraft 元数据只需要
+ * 对象/数组/字符串/数字/布尔）。
+ *
+ * <p>解析结果是 {@link Map}、{@link List}、{@link String}、{@link Double}、
+ * {@link Boolean} 或 {@code null}；序列化接受同样的结构。</p>
+ */
+public final class Json {
     private final String text;
     private int index;
 
@@ -14,7 +20,8 @@ final class Json {
         this.text = text;
     }
 
-    static Object parse(String text) throws MclhrException {
+    /** 解析一段 JSON 文本。 */
+    public static Object parse(String text) throws MclhrException {
         Json parser = new Json(text);
         Object value = parser.parseValue();
         parser.skipWhitespace();
@@ -22,6 +29,73 @@ final class Json {
             throw new MclhrException("JSON 末尾存在多余内容 @" + parser.index);
         }
         return value;
+    }
+
+    /** 序列化为单行 JSON 文本（便于生成清单、CLI 输出）。 */
+    public static String write(Object value) {
+        StringBuilder builder = new StringBuilder();
+        write(value, builder);
+        return builder.toString();
+    }
+
+    private static void write(Object value, StringBuilder out) {
+        if (value == null) {
+            out.append("null");
+        } else if (value instanceof String string) {
+            writeString(string, out);
+        } else if (value instanceof Boolean || value instanceof Number) {
+            out.append(value);
+        } else if (value instanceof Map<?, ?> map) {
+            out.append('{');
+            boolean first = true;
+            for (Map.Entry<?, ?> entry : map.entrySet()) {
+                if (!first) {
+                    out.append(',');
+                }
+                first = false;
+                writeString(String.valueOf(entry.getKey()), out);
+                out.append(':');
+                write(entry.getValue(), out);
+            }
+            out.append('}');
+        } else if (value instanceof Iterable<?> iterable) {
+            out.append('[');
+            boolean first = true;
+            for (Object item : iterable) {
+                if (!first) {
+                    out.append(',');
+                }
+                first = false;
+                write(item, out);
+            }
+            out.append(']');
+        } else {
+            writeString(value.toString(), out);
+        }
+    }
+
+    private static void writeString(String value, StringBuilder out) {
+        out.append('"');
+        for (int i = 0; i < value.length(); i++) {
+            char c = value.charAt(i);
+            switch (c) {
+                case '"' -> out.append("\\\"");
+                case '\\' -> out.append("\\\\");
+                case '\n' -> out.append("\\n");
+                case '\r' -> out.append("\\r");
+                case '\t' -> out.append("\\t");
+                case '\b' -> out.append("\\b");
+                case '\f' -> out.append("\\f");
+                default -> {
+                    if (c < 0x20) {
+                        out.append(String.format("\\u%04x", (int) c));
+                    } else {
+                        out.append(c);
+                    }
+                }
+            }
+        }
+        out.append('"');
     }
 
     private Object parseValue() throws MclhrException {

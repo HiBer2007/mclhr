@@ -9,7 +9,7 @@ import java.util.List;
  * <pre>{@code
  * Mclhr mclhr = Mclhr.builder()
  *         .store(Path.of("shared-libraries"))
- *         .store(Path.of("instance-libraries"))
+ *         .store(MclhrStore.maven(Path.of("instance/libraries")))
  *         .build();
  *
  * List<Path> jars = mclhr.resolve(MclhrManifest.parse(json));
@@ -27,6 +27,10 @@ public final class Mclhr {
 
     public static Builder builder() {
         return new Builder();
+    }
+
+    public MclhrResolver resolver() {
+        return resolver;
     }
 
     public List<Path> resolve(MclhrManifest manifest) throws MclhrException {
@@ -69,19 +73,42 @@ public final class Mclhr {
     }
 
     public static final class Builder {
-        private final java.util.List<Path> stores = new java.util.ArrayList<>();
+        private final java.util.List<MclhrStore> stores = new java.util.ArrayList<>();
         private boolean failOnMissing = true;
 
+        /** 扁平目录仓（最高优先级按添加顺序）。 */
         public Builder store(Path store) {
+            if (store != null) {
+                stores.add(MclhrStore.flat(store));
+            }
+            return this;
+        }
+
+        /** 任意布局的库仓。 */
+        public Builder store(MclhrStore store) {
             if (store != null) {
                 stores.add(store);
             }
             return this;
         }
 
+        /** Maven 布局仓（Minecraft {@code libraries/}）。 */
+        public Builder maven(Path root) {
+            return store(MclhrStore.maven(root));
+        }
+
         public Builder stores(List<Path> stores) {
             if (stores != null) {
                 for (Path store : stores) {
+                    store(store);
+                }
+            }
+            return this;
+        }
+
+        public Builder storesOf(List<MclhrStore> stores) {
+            if (stores != null) {
+                for (MclhrStore store : stores) {
                     store(store);
                 }
             }

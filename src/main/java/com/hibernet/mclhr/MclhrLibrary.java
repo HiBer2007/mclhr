@@ -41,6 +41,18 @@ public record MclhrLibrary(String group, String artifact, String version,
         return base + ".jar";
     }
 
+    /**
+     * Maven 布局下的相对路径（Minecraft {@code libraries/}）：
+     * {@code group/path/artifact/version/artifact-version[-classifier].jar}。
+     */
+    public String mavenPath() {
+        String fileName = artifact + "-" + version;
+        if (classifier != null && !classifier.isBlank()) {
+            fileName += "-" + classifier;
+        }
+        return group.replace('.', '/') + "/" + artifact + "/" + version + "/" + fileName + ".jar";
+    }
+
     public static MclhrLibrary fromJson(Map<String, Object> object) throws MclhrException {
         String group = string(object, "group");
         String artifact = string(object, "artifact");
