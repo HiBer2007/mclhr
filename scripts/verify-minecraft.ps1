@@ -223,7 +223,8 @@ if (-not $SkipNeoForge -and (Test-Path (Join-Path $sharedNeoMods "test-neoforge-
         -StopOn "[MCLHR-TEST] neoforge-mod loaded from external directory" `
         -Mods @() -ModDirs @($sharedNeoMods) -Drivers
 } else {
-    $results.Add([pscustomobject]@{ Name = "neoforge-26.3-moddir-driver"; Status = "SKIP"; Detail = "缺少 test-neoforge-mod.jar" })
+    $detail = if ($SkipNeoForge) { "已按 -SkipNeoForge 跳过" } else { "缺少 test-neoforge-mod.jar" }
+    $results.Add([pscustomobject]@{ Name = "neoforge-26.3-moddir-driver"; Status = "SKIP"; Detail = $detail })
 }
 # 12) Forge 1.20.1：agent 相位 + 驱动（ApplyJvm）
 Invoke-Scenario -Name "forge-1.20.1-agent-driver" -Instance $forgeInstance -Java $Java17 -StopOn "Done (" -Agent -Drivers
