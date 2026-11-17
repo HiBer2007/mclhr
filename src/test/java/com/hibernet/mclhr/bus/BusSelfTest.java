@@ -191,6 +191,19 @@ public final class BusSelfTest {
     // ------------------------------------------------------------------
 
     private static Path driversDirectory() {
+        // 位置无关：从 test-classes 的 code source 推导 <build>/drivers，
+        // 这样从任意工作目录运行自测都能找到驱动。
+        try {
+            Path location = Path.of(BusSelfTest.class.getProtectionDomain()
+                    .getCodeSource().getLocation().toURI());
+            Path build = Files.isDirectory(location) ? location.getParent() : location.getParent();
+            Path drivers = build.resolve("drivers");
+            if (Files.isDirectory(drivers)) {
+                return drivers;
+            }
+        } catch (Exception ignored) {
+            // 退回工作目录
+        }
         Path drivers = Path.of("build", "drivers");
         if (!Files.isDirectory(drivers)) {
             throw new AssertionError("缺少驱动目录（先执行 build.ps1）: " + drivers.toAbsolutePath());
