@@ -2,7 +2,7 @@
 
 > 状态：**v0 / v1 / v2 已完成**（2026-11，2.2.0）
 > 目标版本：`mclhr 2.2.0` / `mclhr-ld-spi 2.2.0`
-> 关联文档：`README.md`、`DESIGN.md`、`../docs/MCLHR-MINECRAFT.md`
+> 关联文档：`README.md`、`DESIGN.md`、`MINECRAFT.md`
 
 ## 1. 定位（不变）
 
@@ -147,12 +147,12 @@ core jar 内嵌 `ld-spi` 类，保证 `-javaagent:mclhr.jar` 单文件可用；
 - `mclhr` / `mclhr-ld-spi` / 三个驱动均为 `2.2.0`；
 - `build.ps1 -RunTests` 通过（`SelfTest` / `LoaderSelfTest` / `McSelfTest` /
   `BusSelfTest` / `CatalogSelfTest`）；
-- `scripts/verify-mclhr-minecraft.ps1` 14/14 通过
+- `scripts/verify-minecraft.ps1` 14/14 通过
   （Fabric / Connector / Forge / NeoForge / 驱动 / agent+驱动 / 外部 mod 目录 / 物化 / 内置 fallback）；
 - 驱动隔离可验证：驱动被隔离加载、只看到 `ld-spi` 契约；
 - 预检可验证：重复类 / 损坏 jar / 主类缺失都能报错，平台分类 jar 不误报；
 - 额外 mod 目录可验证：Fabric 目录、NeoForge jar 列表、Forge 物化都能真实加载；
-- 文档：`README.md`、`DESIGN.md`、`../docs/MCLHR-MINECRAFT.md` 同步。
+- 文档：`README.md`、`DESIGN.md`、`MINECRAFT.md` 同步。
 
 ## 9. 风险
 

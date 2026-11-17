@@ -1,0 +1,16 @@
+{
+  "jars": [
+    {
+      "identifier": {
+        "group": "com.mclhrtest",
+        "artifact": "nestedforge"
+      },
+      "version": {
+        "range": "[1.0,2.0)",
+        "artifactVersion": "1.0.0"
+      },
+      "path": "META-INF/jarjar/nestedforge-1.0.0.jar",
+      "isObfuscated": false
+    }
+  ]
+}

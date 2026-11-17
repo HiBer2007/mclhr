@@ -63,7 +63,7 @@ mclhr (core)     总线实现、驱动注册与隔离、完整性检查、ext.mi
 | NeoForge | `fml.modFolders`（`InDevFolderLocator` 读，按 `File.pathSeparator` 切分） | **jar 文件**列表（驱动把目录展开成 jar） |
 | Forge | 无 | 只能物化/链接到 `mods/`（驱动显式告警） |
 
-Fabric 的目录、NeoForge 的 jar 列表均已用真实服务端验证（见 `docs/MCLHR-MINECRAFT.md` §7）。
+Fabric 的目录、NeoForge 的 jar 列表均已用真实服务端验证（见 `MINECRAFT.md` §7）。
 
 ## mod 目录 catalog
 

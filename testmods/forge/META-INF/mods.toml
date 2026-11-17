@@ -1,0 +1,12 @@
+modLoader="javafml"
+loaderVersion="[47,)"
+license="MIT"
+issueTrackerURL="https://example.invalid/mclhr"
+
+[[mods]]
+modId="mclhrtestforge"
+version="1.0.0"
+displayName="MCLHR Test Forge Mod"
+description='''
+Headless verification mod for mclhr: checks that Forge loads the mod and that JarJar nested libraries are visible.
+'''

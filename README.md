@@ -234,10 +234,24 @@ net/minecraftforge/forge/1.20.1-47.4.29/forge-1.20.1-47.4.29-universal.jar
 ./gradlew build           # 含 :ld-spi 与 :drivers:fabric
 ```
 
-产物：`build/mclhr.jar`、`build/drivers/mclhr-driver-fabric.jar`。
+产物：`build/mclhr.jar`、`build/drivers/mclhr-driver-*.jar`。
+
+## 验证（Minecraft）
+
+```powershell
+# 1) 构建（含三个驱动与单元自测）
+.\build.ps1 -RunTests
+
+# 2) 无头矩阵：需要本地已安装的服务端测试目录（默认 K:\MCLHR-MC-TEST）
+pwsh -NoProfile -File scripts\verify-minecraft.ps1
+pwsh -NoProfile -File scripts\verify-minecraft.ps1 -SkipNeoForge
+```
+
+测试模组源码在 `testmods/`，由 `scripts/build-testmods.ps1` 用 `javac + jar` 直接构建
+（不依赖 ForgeGradle / Fabric Loom）；测试根目录可用 `-Root` 覆盖。
 
 ## 文档
 
-- [PLAN.md](PLAN.md)：2.0 的驱动架构、总线/预检/隔离语义、里程碑；
+- [PLAN.md](PLAN.md)：驱动架构、总线/预检/隔离语义、里程碑；
 - [DESIGN.md](DESIGN.md)：组件与设计取舍；
-- `../docs/MCLHR-MINECRAFT.md`：Minecraft 四代启动契约与无头验证矩阵。
+- [MINECRAFT.md](MINECRAFT.md)：Minecraft 四代启动契约、驱动/物化与无头验证矩阵。

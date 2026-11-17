@@ -1,0 +1,14 @@
+{
+  "schemaVersion": 1,
+  "id": "mclhrtest",
+  "version": "1.0.0",
+  "name": "MCLHR Test Mod",
+  "description": "Headless verification mod for mclhr: checks Fabric mod loading and JiJ nested jars.",
+  "environment": "*",
+  "entrypoints": {
+    "main": ["com.mclhrtest.TestMod"]
+  },
+  "jars": [
+    {"file": "META-INF/jars/nested.jar"}
+  ]
+}
