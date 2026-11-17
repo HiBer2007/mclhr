@@ -128,7 +128,7 @@ java -jar mclhr.jar mc run       --instance <dir> --side server --mod-dir <dir> 
 | --- | --- | --- | --- |
 | Fabric / Quilt | KnotServer、intermediary、`fabric.gameJarPath` | `fabric.addMods` | ✅ 目录（`fabric.addMods`） |
 | NeoForge 20.x / 26.x | `libraryDirectory` | 同左 | ✅ 目录展开为 jar（`fml.modFolders`） |
-| Forge 1.17–26.x | `libraryDirectory` | 同左 | ❌ 无等价属性（只能物化到 `mods/`） |
+| Forge 1.17–26.x | `libraryDirectory` | 同左 | ❌ 无等价属性（用 `mc mods sync --materialize` 物化） |
 
 驱动也可以只做「观察者」：例如 Forge 驱动在收到额外 mod 目录时会明确告警，而不是静默忽略。
 
