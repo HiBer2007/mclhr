@@ -1,5 +1,14 @@
 package com.hibernet.mclhr.agent;
 
+import com.hibernet.mclhr.bus.DriverRegistry;
+import com.hibernet.mclhr.ld.bus.ApplyJvm;
+import com.hibernet.mclhr.ld.data.DriverContext;
+import com.hibernet.mclhr.ld.data.JvmDraft;
+import com.hibernet.mclhr.ld.data.JvmInput;
+import com.hibernet.mclhr.ld.data.ModuleAccess;
+import com.hibernet.mclhr.ld.data.Side;
+import com.hibernet.mclhr.ld.log.MclhrLog;
+
 import java.io.File;
 import java.io.IOException;
 import java.lang.Module;
@@ -9,6 +18,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
@@ -53,6 +63,7 @@ public final class MclhrAgent {
             error("读取计划失败: " + planPath + " (" + t + ")");
             return;
         }
+        plan = applyDrivers(plan);
         verbose = plan.verbose();
         applyProperties(plan);
         int added = applyClasspath(plan, instrumentation);
@@ -65,6 +76,60 @@ public final class MclhrAgent {
 
     public static void agentmain(String args, Instrumentation instrumentation) {
         premain(args, instrumentation);
+    }
+
+    /**
+     * agent 相位驱动：从 {@code -Dmclhr.drivers} 加载驱动，派发 {@link ApplyJvm}，
+     * 把驱动贡献合并进计划。
+     */
+    private static AgentPlan applyDrivers(AgentPlan plan) {
+        String drivers = System.getProperty("mclhr.drivers", "").trim();
+        if (drivers.isEmpty()) {
+            return plan;
+        }
+        List<Path> directories = new ArrayList<>();
+        for (String part : drivers.split(java.util.regex.Pattern.quote(File.pathSeparator))) {
+            if (!part.isBlank()) {
+                directories.add(Path.of(part));
+            }
+        }
+        try {
+            DriverRegistry registry = DriverRegistry.load(directories);
+            if (!registry.bus().handles(ApplyJvm.class)) {
+                return plan;
+            }
+            JvmInput input = JvmInput.builder()
+                    .instanceRoot(plan.instanceRoot())
+                    .versionId(plan.versionId())
+                    .mainClass(plan.mainClass())
+                    .side("server".equalsIgnoreCase(plan.side()) ? Side.SERVER : Side.CLIENT)
+                    .classpath(plan.classpath())
+                    .properties(plan.properties())
+                    .modDirectories(plan.modDirectories())
+                    .build();
+            JvmDraft draft = registry.bus().dispatch(ApplyJvm.INSTANCE,
+                    new DriverContext(input, MclhrLog.get("agent")));
+            if (draft.isEmpty()) {
+                return plan;
+            }
+            Map<String, String> properties = new LinkedHashMap<>(plan.properties());
+            properties.putAll(draft.properties());
+            List<Path> classpath = new ArrayList<>(plan.classpath());
+            classpath.addAll(draft.extraClasspath());
+            List<ModuleAccess> opens = new ArrayList<>(plan.opens());
+            opens.addAll(draft.opens());
+            List<ModuleAccess> exports = new ArrayList<>(plan.exports());
+            exports.addAll(draft.exports());
+            info("驱动补充：属性 " + draft.properties().size()
+                    + "，classpath +" + draft.extraClasspath().size()
+                    + "，opens/exports " + draft.opens().size() + "/" + draft.exports().size());
+            return new AgentPlan(classpath, properties, opens, exports, plan.verbose(),
+                    plan.instanceRoot(), plan.versionId(), plan.side(), plan.mainClass(),
+                    plan.modDirectories());
+        } catch (Throwable t) {
+            warn("驱动应用失败，按原计划继续：" + t);
+            return plan;
+        }
     }
 
     private static void applyProperties(AgentPlan plan) {
@@ -112,10 +177,10 @@ public final class MclhrAgent {
         return added.size();
     }
 
-    private static int applyModuleAccess(List<AgentPlan.ModuleAccess> accesses, boolean open,
+    private static int applyModuleAccess(List<ModuleAccess> accesses, boolean open,
                                          Instrumentation instrumentation) {
         int applied = 0;
-        for (AgentPlan.ModuleAccess access : accesses) {
+        for (ModuleAccess access : accesses) {
             if (applyAccess(access, open, instrumentation)) {
                 applied++;
             }
@@ -123,7 +188,7 @@ public final class MclhrAgent {
         return applied;
     }
 
-    private static boolean applyAccess(AgentPlan.ModuleAccess access, boolean open,
+    private static boolean applyAccess(ModuleAccess access, boolean open,
                                        Instrumentation instrumentation) {
         Module source = ModuleLayer.boot().findModule(access.source()).orElse(null);
         if (source == null) {

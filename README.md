@@ -19,9 +19,9 @@ mclhr 只做一件事：**决定加载器的输入是什么，并保证这些输
 ```
 mclhr-ld-spi            驱动契约 + 类型化操作总线 + DTO + 日志 API（零依赖，独立版本）
 mclhr                   core：总线实现、驱动注册与隔离、完整性检查、ext.minecraft、agent、CLI
-mclhr-driver-fabric     加载器驱动（独立 jar，只依赖 mclhr-ld-spi）
-mclhr-driver-forge      后续
-mclhr-driver-neoforge   后续
+mclhr-driver-fabric     加载器驱动：Knot / intermediary / fabric.addMods
+mclhr-driver-forge      加载器驱动：libraryDirectory（Forge 无 fml.modFolders）
+mclhr-driver-neoforge   加载器驱动：libraryDirectory / fml.modFolders
 ```
 
 core jar 内嵌 `mclhr-ld-spi`，保证 `-javaagent:mclhr.jar` 单文件可用；
@@ -33,7 +33,11 @@ core jar 内嵌 `mclhr-ld-spi`，保证 `-javaagent:mclhr.jar` 单文件可用�
   `group/path/artifact/version/...` 按优先级混排；
 - **Minecraft 扩展**：版本 JSON（rules / natives / inheritsFrom）、安装器 args 文件、
   四代启动契约、模组扫描（fabric.mod.json / mods.toml / JarJar / JiJ）；
-- **加载器驱动**：类型化操作总线（`ComposeLaunch` 等），驱动只能贡献数据、不能替换流程；
+- **加载器驱动**：两相类型化操作总线——`ComposeLaunch`（启动器进程：主类 / 库 / 属性 / 参数）
+  与 `ApplyJvm`（游戏 JVM premain：属性 / opens / extra classpath）；
+  驱动只能贡献数据、不能替换流程；
+- **额外 mod 目录**：`--mod-dir`，由驱动翻译成加载器认可的形态
+  （Fabric `fabric.addMods` 目录、NeoForge `fml.modFolders` jar 列表；Forge 无等价属性）；
 - **驱动隔离**：每个驱动独立 ClassLoader（child-first），父加载器只暴露 `com.hibernet.mclhr.ld.*` 与 JDK；
 - **完整性预检**：`mc check`，只报缺失 / 重复 / 损坏，不解析依赖；
 - **日志**：内置 `MclhrLog`；宿主可桥接任意日志框架；classpath 有 SLF4J 时自动桥接，
@@ -67,6 +71,11 @@ public final class MyDriver implements Driver {
             draft.property("my.loader.home", context.instanceRoot().toString());
             draft.artifact(ArtifactRef.optional("com.example", "loader-runtime", "1.0"));
         });
+        // agent 相位：premain 里改运行中的 JVM
+        bus.subscribe(ApplyJvm.class, 100, (context, draft) -> {
+            if (context.jvm().modDirectories().isEmpty()) return;
+            draft.property("my.loader.extraMods", join(context.jvm().modDirectories()));
+        });
     }
 }
 ```
@@ -92,9 +101,22 @@ java -jar mclhr.jar mc doctor --instance <dir>
 # 驱动
 java -jar mclhr.jar mc drivers --drivers <dir>
 java -jar mclhr.jar mc plan    --instance <dir> --side server --drivers <dir>
+java -jar mclhr.jar mc run     --instance <dir> --side server --drivers <dir> \
+     --mod-dir <dir> --no-check
 ```
 
-`--store` / `--drivers` 可重复，顺序即优先级；`--allow-missing` 跳过缺失库。
+`--store` / `--drivers` / `--mod-dir` 可重复，顺序即优先级；`--allow-missing` 跳过缺失库。
+不传 `--drivers` 时，会自动使用 `<instance>/.mclhr/drivers`（若存在）；`--no-drivers` 强制内置 fallback。
+
+## 驱动矩阵
+
+| 加载器 | ComposeLaunch | ApplyJvm | 额外 mod 目录 |
+| --- | --- | --- | --- |
+| Fabric / Quilt | KnotServer、intermediary、`fabric.gameJarPath` | `fabric.addMods` | ✅ 目录（`fabric.addMods`） |
+| NeoForge 20.x / 26.x | `libraryDirectory` | 同左 | ✅ 目录展开为 jar（`fml.modFolders`） |
+| Forge 1.17–26.x | `libraryDirectory` | 同左 | ❌ 无等价属性（只能物化到 `mods/`） |
+
+驱动也可以只做「观察者」：例如 Forge 驱动在收到额外 mod 目录时会明确告警，而不是静默忽略。
 
 ## 日志
 

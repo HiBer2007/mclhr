@@ -155,7 +155,10 @@ public final class McCli {
         command.add(javaExecutable.toString());
         if (options.agent != null) {
             com.hibernet.mclhr.agent.AgentPlan agentPlan = com.hibernet.mclhr.agent.AgentPlan
-                    .from(plan.jvmArgs(), plan.classpath(), options.verbose);
+                    .from(plan.jvmArgs(), plan.classpath(), options.verbose)
+                    .withContext(options.instance(), options.version,
+                            options.side == LaunchRequest.Side.SERVER ? "server" : "client",
+                            plan.mainClass(), options.modDirectories);
             Path planFile;
             try {
                 planFile = Files.createTempFile("mclhr-agent", ".json");
@@ -164,6 +167,11 @@ public final class McCli {
                 throw new McException("创建 agent 计划文件失败", e);
             }
             command.add("-javaagent:" + options.agent + "=" + planFile);
+            List<Path> directories = driverDirectories(options);
+            if (!directories.isEmpty()) {
+                command.add("-Dmclhr.drivers=" + String.join(java.io.File.pathSeparator,
+                        directories.stream().map(Path::toString).toList()));
+            }
             command.addAll(moduleArguments(plan.jvmArgs()));
             if (plan.mainClass() != null) {
                 command.add(plan.mainClass());
@@ -331,17 +339,42 @@ public final class McCli {
     }
 
     private static LaunchPlanner planner(Options options) throws McException {
-        DriverRegistry registry = options.driverDirectories.isEmpty() ? null : registry(options);
+        List<Path> directories = driverDirectories(options);
+        DriverRegistry registry = directories.isEmpty() ? null : RegistryHolder.load(directories);
         return registry == null
                 ? new LaunchPlanner(options.instance())
                 : new LaunchPlanner(options.instance(), registry);
     }
 
     private static DriverRegistry registry(Options options) throws McException {
-        try {
-            return DriverRegistry.load(options.driverDirectories);
-        } catch (DriverException e) {
-            throw new McException("驱动加载失败: " + e.getMessage(), e);
+        return RegistryHolder.load(driverDirectories(options));
+    }
+
+    private static List<Path> driverDirectories(Options options) throws McException {
+        if (options.noDrivers) {
+            return List.of();
+        }
+        List<Path> directories = new ArrayList<>(options.driverDirectories);
+        if (directories.isEmpty()) {
+            Path instanceDrivers = options.instance().resolve(".mclhr").resolve("drivers");
+            if (Files.isDirectory(instanceDrivers)) {
+                directories.add(instanceDrivers);
+            }
+        }
+        return directories;
+    }
+
+    /** 驱动加载的薄封装，把 DriverException 转成 McException。 */
+    private static final class RegistryHolder {
+        private RegistryHolder() {
+        }
+
+        static DriverRegistry load(List<Path> directories) throws McException {
+            try {
+                return DriverRegistry.load(directories);
+            } catch (DriverException e) {
+                throw new McException("驱动加载失败: " + e.getMessage(), e);
+            }
         }
     }
 
@@ -491,6 +524,7 @@ public final class McCli {
         private final List<Path> modDirectories = new ArrayList<>();
         private boolean noCheck;
         private boolean deepCheck;
+        private boolean noDrivers;
         private final List<String> stopOn = new ArrayList<>(List.of("Done ("));
         private int timeoutSeconds = 180;
         private boolean noStop;
@@ -510,6 +544,7 @@ public final class McCli {
                     case "--out" -> out = Path.of(value(args, ++i, arg));
                     case "--agent" -> agent = Path.of(value(args, ++i, arg));
                     case "--drivers" -> driverDirectories.add(Path.of(value(args, ++i, arg)));
+                    case "--no-drivers" -> noDrivers = true;
                     case "--mod-dir" -> modDirectories.add(Path.of(value(args, ++i, arg)));
                     case "--no-check" -> noCheck = true;
                     case "--deep" -> deepCheck = true;

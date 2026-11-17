@@ -2,6 +2,7 @@ package com.hibernet.mclhr.agent;
 
 import com.hibernet.mclhr.Json;
 import com.hibernet.mclhr.MclhrException;
+import com.hibernet.mclhr.ld.data.ModuleAccess;
 
 import java.io.IOException;
 import java.nio.file.Files;
@@ -17,33 +18,36 @@ import java.util.Map;
  * <p>由 {@code mclhr mc plan --print agent} 生成，交给
  * {@code -javaagent:mclhr.jar=<plan.json>} 在 premain 阶段应用。</p>
  *
- * <p>之所以需要 agent：很多加载器（Forge 的 Bootstraplauncher、Fabric 的 Knot）
- * 在 {@code main} 之前就读 {@code java.class.path}、系统属性与 JPMS 开放规则，
- * 启动器若把这些全部塞进命令行会非常脆弱（引号、长度上限、跨平台差异）。
- * agent 可以在同一个 JVM 里、用同一套 mclhr 解析结果，原子地完成这些修正。</p>
+ * <p>除 classpath / 属性 / JPMS 访问外，还携带少量上下文（实例目录、版本、side、
+ * 主类、额外 mod 目录），供驱动在 {@code ApplyJvm} 操作里使用。</p>
  */
 public final class AgentPlan {
-
-    /** 一条 {@code --add-opens} / {@code --add-exports}。 */
-    public record ModuleAccess(String source, String packageName, List<String> targets) {
-        public ModuleAccess {
-            targets = targets == null ? List.of() : List.copyOf(targets);
-        }
-    }
 
     private final List<Path> classpath;
     private final Map<String, String> properties;
     private final List<ModuleAccess> opens;
     private final List<ModuleAccess> exports;
     private final boolean verbose;
+    private final Path instanceRoot;
+    private final String versionId;
+    private final String side;
+    private final String mainClass;
+    private final List<Path> modDirectories;
 
     public AgentPlan(List<Path> classpath, Map<String, String> properties,
-                     List<ModuleAccess> opens, List<ModuleAccess> exports, boolean verbose) {
+                     List<ModuleAccess> opens, List<ModuleAccess> exports, boolean verbose,
+                     Path instanceRoot, String versionId, String side, String mainClass,
+                     List<Path> modDirectories) {
         this.classpath = classpath == null ? List.of() : List.copyOf(classpath);
         this.properties = properties == null ? Map.of() : Map.copyOf(properties);
         this.opens = opens == null ? List.of() : List.copyOf(opens);
         this.exports = exports == null ? List.of() : List.copyOf(exports);
         this.verbose = verbose;
+        this.instanceRoot = instanceRoot;
+        this.versionId = versionId;
+        this.side = side;
+        this.mainClass = mainClass;
+        this.modDirectories = modDirectories == null ? List.of() : List.copyOf(modDirectories);
     }
 
     public List<Path> classpath() {
@@ -64,6 +68,26 @@ public final class AgentPlan {
 
     public boolean verbose() {
         return verbose;
+    }
+
+    public Path instanceRoot() {
+        return instanceRoot;
+    }
+
+    public String versionId() {
+        return versionId;
+    }
+
+    public String side() {
+        return side;
+    }
+
+    public String mainClass() {
+        return mainClass;
+    }
+
+    public List<Path> modDirectories() {
+        return modDirectories;
     }
 
     /** 从启动计划的 JVM 参数里提取 agent 需要应用的内容。 */
@@ -110,7 +134,14 @@ public final class AgentPlan {
                 }
             }
         }
-        return new AgentPlan(jars, properties, opens, exports, verbose);
+        return new AgentPlan(jars, properties, opens, exports, verbose, null, null, null, null, List.of());
+    }
+
+    /** 补充驱动所需的上下文。 */
+    public AgentPlan withContext(Path instanceRoot, String versionId, String side, String mainClass,
+                                 List<Path> modDirectories) {
+        return new AgentPlan(classpath, properties, opens, exports, verbose,
+                instanceRoot, versionId, side, mainClass, modDirectories);
     }
 
     static ModuleAccess parseAccess(String value) {
@@ -143,6 +174,21 @@ public final class AgentPlan {
         root.put("opens", accessToJson(opens));
         root.put("exports", accessToJson(exports));
         root.put("verbose", verbose);
+        if (instanceRoot != null) {
+            root.put("instanceRoot", instanceRoot.toString());
+        }
+        if (versionId != null) {
+            root.put("versionId", versionId);
+        }
+        if (side != null) {
+            root.put("side", side);
+        }
+        if (mainClass != null) {
+            root.put("mainClass", mainClass);
+        }
+        if (!modDirectories.isEmpty()) {
+            root.put("modDirectories", modDirectories.stream().map(Path::toString).toList());
+        }
         return Json.write(root);
     }
 
@@ -154,8 +200,8 @@ public final class AgentPlan {
         List<Path> classpath = new ArrayList<>();
         if (map.get("classpath") instanceof List<?> list) {
             for (Object item : list) {
-                if (item instanceof String text2) {
-                    classpath.add(Path.of(text2));
+                if (item instanceof String path) {
+                    classpath.add(Path.of(path));
                 }
             }
         }
@@ -165,9 +211,23 @@ public final class AgentPlan {
                 property(properties, String.valueOf(entry.getKey()), entry.getValue());
             }
         }
+        List<Path> modDirectories = new ArrayList<>();
+        if (map.get("modDirectories") instanceof List<?> list) {
+            for (Object item : list) {
+                if (item instanceof String path) {
+                    modDirectories.add(Path.of(path));
+                }
+            }
+        }
+        String instanceRoot = map.get("instanceRoot") instanceof String value ? value : null;
+        String versionId = map.get("versionId") instanceof String value ? value : null;
+        String side = map.get("side") instanceof String value ? value : null;
+        String mainClass = map.get("mainClass") instanceof String value ? value : null;
         return new AgentPlan(classpath, properties,
                 accessFromJson(map.get("opens")), accessFromJson(map.get("exports")),
-                Boolean.TRUE.equals(map.get("verbose")));
+                Boolean.TRUE.equals(map.get("verbose")),
+                instanceRoot == null ? null : Path.of(instanceRoot), versionId, side, mainClass,
+                modDirectories);
     }
 
     private static void property(Map<String, String> properties, String key, Object value) {

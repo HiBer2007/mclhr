@@ -1,10 +1,12 @@
 package com.hibernet.mclhr.driver.fabric;
 
-import com.hibernet.mclhr.ld.DriverDescriptor;
 import com.hibernet.mclhr.ld.Driver;
+import com.hibernet.mclhr.ld.DriverDescriptor;
+import com.hibernet.mclhr.ld.bus.ApplyJvm;
 import com.hibernet.mclhr.ld.bus.ComposeLaunch;
 import com.hibernet.mclhr.ld.bus.MclhrBus;
 import com.hibernet.mclhr.ld.data.ArtifactRef;
+import com.hibernet.mclhr.ld.data.JvmInput;
 import com.hibernet.mclhr.ld.data.LaunchInput;
 import com.hibernet.mclhr.ld.data.Side;
 
@@ -15,10 +17,9 @@ import java.util.List;
  * Fabric / Quilt 驱动：只贡献「加载器期望的输入形态」。
  *
  * <ul>
- *   <li>服务端主类换成 {@code KnotServer}；</li>
- *   <li>补充 {@code net.fabricmc:intermediary:<gameVersion>}；</li>
- *   <li>设置 {@code fabric.gameJarPath}；</li>
- *   <li>若启动器配置了额外 mod 目录，通过 {@code fabric.addMods} 传入（路径分隔符列表）。</li>
+ *   <li>规划相位：服务端主类换成 {@code KnotServer}、补 {@code intermediary}、
+ *       设置 {@code fabric.gameJarPath}、把额外 mod 目录传给 {@code fabric.addMods}；</li>
+ *   <li>agent 相位：同样把额外 mod 目录写进 {@code fabric.addMods}（premain 早于 Loader 读取）。</li>
  * </ul>
  *
  * <p>不参与 Fabric Loader 的类加载、依赖解析与 remap。</p>
@@ -30,7 +31,7 @@ public final class FabricDriver implements Driver {
 
     @Override
     public DriverDescriptor descriptor() {
-        return DriverDescriptor.of("fabric", "Fabric Loader", "2.0.0", 100,
+        return DriverDescriptor.of("fabric", "Fabric Loader", "2.1.0", 100,
                 "Fabric/Quilt：Knot 主类、intermediary、fabric.gameJarPath、fabric.addMods");
     }
 
@@ -38,6 +39,9 @@ public final class FabricDriver implements Driver {
     public void mount(MclhrBus bus) {
         bus.subscribe(ComposeLaunch.class, 100, (context, draft) -> {
             LaunchInput input = context.input();
+            if (input == null) {
+                return;
+            }
             String mainClass = input.mainClass();
             if (mainClass == null || !mainClass.startsWith(MAIN_PREFIX)) {
                 return;
@@ -62,6 +66,18 @@ public final class FabricDriver implements Driver {
                 draft.note("fabric.addMods -> " + extraModDirectories.size() + " 个目录");
             }
             draft.note("fabric driver: knot + intermediary");
+        });
+
+        bus.subscribe(ApplyJvm.class, 100, (context, draft) -> {
+            JvmInput input = context.jvm();
+            if (input == null || input.modDirectories().isEmpty()) {
+                return;
+            }
+            if (input.mainClass() == null || !input.mainClass().startsWith(MAIN_PREFIX)) {
+                return;
+            }
+            draft.property("fabric.addMods", join(input.modDirectories()));
+            draft.note("fabric.addMods (agent) -> " + input.modDirectories().size() + " 个目录");
         });
     }
 

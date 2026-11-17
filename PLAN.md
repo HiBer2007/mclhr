@@ -1,7 +1,7 @@
 # mclhr 2.0 计划：加载器驱动（loader-driver）架构
 
-> 状态：**v0 已完成**（2026-11），v1 待启动
-> 目标版本：`mclhr 2.0.0` / `mclhr-ld-spi 2.0.0`
+> 状态：**v0 / v1 已完成**（2026-11，2.1.0），v2 待启动
+> 目标版本：`mclhr 2.1.0` / `mclhr-ld-spi 2.1.0`
 > 关联文档：`README.md`、`DESIGN.md`、`../docs/MCLHR-MINECRAFT.md`
 
 ## 1. 定位（不变）
@@ -108,22 +108,38 @@ core jar 内嵌 `ld-spi` 类，保证 `-javaagent:mclhr.jar` 单文件可用；
 - 日志：`MclhrLog` 三段落（宿主 sink → SLF4J 反射 → stderr）；扫描逐项 DEBUG、汇总 INFO。
 - 验证：`fabric-26.3-jij-driver` 与内置路径产出一致（KnotServer + intermediary + 62 项 classpath）。
 
-### v1
-- Forge / NeoForge 驱动迁移，内置 `LoaderKind` fallback 退役
-- `ApplyJvm` 操作：agent 相位也走驱动（opens/exports/properties）
-- `mc plan --drivers` 默认启用、`--no-drivers` 回退
+### v1（已完成，2.1.0）
+- [x] `ApplyJvm` 操作：agent 相位走驱动（属性 / opens / exports / 额外 classpath）
+- [x] `mclhr-driver-forge`：`libraryDirectory` + 额外 mod 目录的明确结论（无 `fml.modFolders`）
+- [x] `mclhr-driver-neoforge`：`libraryDirectory` + `fml.modFolders`（目录展开为 jar）
+- [x] 驱动默认发现：`<instance>/.mclhr/drivers` 自动加载；`--no-drivers` 回退内置
+- [x] 额外 mod 目录：`mc ... --mod-dir <dir>`（Fabric / NeoForge 实跑验证，Forge 告警）
+- [x] 验收：`build.ps1 -RunTests` 通过；无头矩阵 **12/12 通过**
+
+### v1 实施记录（2026-11）
+- agent：`-Dmclhr.drivers=<dirs>` → premain 加载驱动 → `ApplyJvm` → 合并进 `AgentPlan` 后应用；
+  `AgentPlan` JSON 增补 `instanceRoot/versionId/side/mainClass/modDirectories` 上下文。
+- NeoForge：`fml.modFolders` 实际接受 **jar 文件**（`InDevFolderLocator` 直接按文件处理），
+  驱动把目录展开为其中的 `*.jar`；实跑 `[MCLHR-TEST] neoforge-mod loaded from external directory`。
+- Fabric：`fabric.addMods` 接受目录；实跑外部目录中的模组（含 JiJ 嵌套）。
+- Forge：1.20.1 与 26.3 的 fmlloader 都没有 `fml.modFolders`/`modFolders`，
+  驱动对 `--mod-dir` 明确告警「只能物化到 mods/」，不静默忽略。
+- 属性去重：驱动补充的 `-Dkey=value` 若命令行已有同名属性则不重复添加。
 
 ### v2
-- 驱动目录与签名、`mc drivers list/verify`
-- mod 目录 catalog（source / layer / 物化视图）与驱动 `modDirectories` 打通
+- 驱动签名、`mc drivers verify`
+- mod 目录 catalog（source / layer / 物化视图），为 Forge 的物化提供一等公民
+- 内置 `LoaderKind` fallback 退役（默认只走驱动）
 
 ## 8. 验收标准
 
-- `mclhr` 与 `mclhr-ld-spi` 均为 `2.0.0`；
+- `mclhr` / `mclhr-ld-spi` / 三个驱动均为 `2.1.0`；
 - `build.ps1 -RunTests` 通过（`SelfTest` / `LoaderSelfTest` / `McSelfTest` / `BusSelfTest`）；
-- `scripts/verify-mclhr-minecraft.ps1` 9/9 通过（Fabric / Connector / Forge / NeoForge / 驱动模式）；
+- `scripts/verify-mclhr-minecraft.ps1` 12/12 通过
+  （Fabric / Connector / Forge / NeoForge / 驱动 / agent+驱动 / 外部 mod 目录）；
 - 驱动隔离可验证：驱动被隔离加载、只看到 `ld-spi` 契约；
 - 预检可验证：重复类 / 损坏 jar / 主类缺失都能报错，平台分类 jar 不误报；
+- 额外 mod 目录可验证：Fabric 目录与 NeoForge jar 列表均能真实加载；
 - 文档：`README.md`、`DESIGN.md`、`../docs/MCLHR-MINECRAFT.md` 同步。
 
 ## 9. 风险

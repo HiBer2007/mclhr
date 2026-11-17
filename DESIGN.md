@@ -43,12 +43,27 @@ mclhr (core)     总线实现、驱动注册与隔离、完整性检查、ext.mi
 
 ## 总线语义
 
-- `Operation<R>`：core 定义（`id()` + `newResult()`）；v0 是 `ComposeLaunch`。
+- `Operation<R>`：core 定义（`id()` + `newResult()`）。
+- `ComposeLaunch`：启动器进程，产出命令行（主类 / 库 / 属性 / 参数）；
+  `ApplyJvm`：游戏 JVM 的 premain，产出系统属性 / opens / exports / 额外 classpath。
 - `OperationHandler<R>`：驱动实现，签名 `handle(DriverContext, R)`。
 - `subscribe(OperationType, priority, handler)`：驱动在 `mount` 时注册。
 - `dispatch`：按 `(priority, driverId)` 排序，共享结果对象；返回合并结果。
 - 驱动只能贡献或抛 `DriverException`；不能 veto / 替换流程 / 跳过其他驱动。
 - 失败默认 fail-fast，异常携带 `driverId + operationId`。
+- `DriverContext` 按相位持有 `LaunchInput` 或 `JvmInput`（另一侧为 `null`）。
+
+## 额外 mod 目录
+
+`--mod-dir` 只是「输入」，如何让加载器看见由驱动决定：
+
+| 加载器 | 机制 | 形态 |
+| --- | --- | --- |
+| Fabric / Quilt | `fabric.addMods` | 目录列表 |
+| NeoForge | `fml.modFolders`（`InDevFolderLocator` 读，按 `File.pathSeparator` 切分） | **jar 文件**列表（驱动把目录展开成 jar） |
+| Forge | 无 | 只能物化/链接到 `mods/`（驱动显式告警） |
+
+Fabric 的目录、NeoForge 的 jar 列表均已用真实服务端验证（见 `docs/MCLHR-MINECRAFT.md` §7）。
 
 ## 驱动隔离
 
@@ -90,8 +105,7 @@ mclhr (core)     总线实现、驱动注册与隔离、完整性检查、ext.mi
 
 ## 后续
 
-- [ ] forge / neoforge 驱动迁移，内置 `LoaderKind` fallback 退役
-- [ ] `ApplyJvm` 操作：agent 相位也走驱动
-- [ ] mod 目录 catalog（source / layer / 物化视图）与驱动 `modDirectories` 打通
+- [ ] 内置 `LoaderKind` fallback 退役（默认只走驱动；保留 `--no-drivers` 仅作逃生）
+- [ ] mod 目录 catalog（source / layer / 物化视图），把 Forge 的「无属性」场景做成一等公民
 - [ ] 驱动签名与 `mc drivers verify`
 - [ ] store 索引缓存、并行 SHA-1

@@ -193,7 +193,11 @@ public final class LaunchPlanner {
             LaunchPlan base = ArgsFile.read(argsFile, instanceRoot, separator, request.extraProgramArgs());
             warnings.add("server 参数来自安装器 args 文件: " + argsFile.getFileName()
                     + "（相对路径已绝对化）");
-            return withExtraJvmArgs(base, request.extraJvmArgs());
+            LaunchDraft draft = composeForArgs(base, request);
+            if (draft != null) {
+                warnings.addAll(draft.notes());
+            }
+            return applyDraft(base, draft, request);
         }
 
         if (request.versionId() == null || request.versionId().isBlank()) {
@@ -437,29 +441,47 @@ public final class LaunchPlanner {
     /** 调用驱动组合启动草稿；没有驱动或没有处理器时返回 null（走内置 fallback）。 */
     private LaunchDraft compose(VersionMeta meta, LaunchRequest request, Path serverJar)
             throws McException {
-        if (drivers == null || !drivers.bus().handles(ComposeLaunch.class)) {
-            return null;
+        LaunchInput.Builder input = baseInput(request, serverJar)
+                .versionId(meta.id())
+                .gameVersion(meta.gameVersion())
+                .mainClass(meta.mainClass())
+                .javaMajor(meta.javaMajor());
+        for (LibraryEntry library : meta.libraries()) {
+            input.artifact(new ArtifactRef(library.group(), library.artifact(), library.version(),
+                    library.classifier(), null, false));
         }
+        return dispatch(input.build());
+    }
+
+    /** 安装器 args 文件场景：用计划里的主类作为驱动匹配依据。 */
+    private LaunchDraft composeForArgs(LaunchPlan plan, LaunchRequest request) throws McException {
+        LaunchInput.Builder input = baseInput(request, null)
+                .versionId(request.versionId() == null ? "" : request.versionId())
+                .gameVersion("")
+                .mainClass(plan.mainClass());
+        return dispatch(input.build());
+    }
+
+    private LaunchInput.Builder baseInput(LaunchRequest request, Path serverJar) {
         LaunchInput.Builder input = LaunchInput.builder()
                 .instanceRoot(instanceRoot)
                 .gameDir(request.gameDir() == null ? instanceRoot : request.gameDir())
                 .librariesDirectory(librariesDirectory)
                 .versionsDirectory(versionsDirectory)
-                .versionId(meta.id())
-                .gameVersion(meta.gameVersion())
-                .mainClass(meta.mainClass())
                 .platform(request.platform())
                 .side(request.side() == LaunchRequest.Side.SERVER ? Side.SERVER : Side.CLIENT)
-                .javaMajor(meta.javaMajor())
                 .serverJar(serverJar);
-        for (LibraryEntry library : meta.libraries()) {
-            input.artifact(new ArtifactRef(library.group(), library.artifact(), library.version(),
-                    library.classifier(), null, false));
-        }
         for (Path directory : request.modDirectories()) {
             input.modDirectory(directory);
         }
-        DriverContext context = new DriverContext(input.build(), MclhrLog.get("drivers"));
+        return input;
+    }
+
+    private LaunchDraft dispatch(LaunchInput input) throws McException {
+        if (drivers == null || !drivers.bus().handles(ComposeLaunch.class)) {
+            return null;
+        }
+        DriverContext context = new DriverContext(input, MclhrLog.get("drivers"));
         try {
             LaunchDraft draft = drivers.bus().dispatch(ComposeLaunch.INSTANCE, context);
             LOG.debugf("驱动组合完成：main={} artifacts={} properties={}",
@@ -470,7 +492,8 @@ public final class LaunchPlanner {
         }
     }
 
-    private void applyArtifacts(LaunchDraft draft, List<Path> classpath) throws McException {
+    private List<Path> applyArtifacts(LaunchDraft draft, List<Path> classpath) throws McException {
+        List<Path> added = new ArrayList<>();
         for (ArtifactRef ref : draft.artifacts()) {
             MclhrLibrary library = new MclhrLibrary(ref.group(), ref.artifact(), ref.version(),
                     ref.classifier(), null, ref.optional());
@@ -478,6 +501,7 @@ public final class LaunchPlanner {
                 Path jar = resolver.resolve(library, ref.relativePath());
                 if (jar != null) {
                     addUnique(classpath, jar);
+                    added.add(jar);
                     LOG.debugf("驱动补充库: {}", jar.getFileName());
                 } else {
                     LOG.debugf("驱动补充库缺失（optional）: {}", ref.coordinate());
@@ -486,10 +510,57 @@ public final class LaunchPlanner {
                 throw new McException("驱动补充库解析失败 " + ref.coordinate() + ": " + e.getMessage(), e);
             }
         }
+        return added;
+    }
+
+    /**
+     * 把草稿合并回安装器 args 文件生成的计划。
+     *
+     * <p>args 文件场景下 classpath / modulePath 已经写好；驱动通常只补属性
+     * （例如 NeoForge 的 {@code fml.modFolders}）。若驱动确实补充了库，
+     * 会追加到 {@code -cp}/{@code -classpath} 的值里。</p>
+     */
+    private LaunchPlan applyDraft(LaunchPlan base, LaunchDraft draft, LaunchRequest request)
+            throws McException {
+        if (draft == null) {
+            return withExtraJvmArgs(base, request.extraJvmArgs());
+        }
+        List<Path> classpath = new ArrayList<>(base.classpath());
+        List<Path> added = applyArtifacts(draft, classpath);
+        List<String> jvmArgs = new ArrayList<>(base.jvmArgs());
+        jvmArgs.addAll(request.extraJvmArgs());
+        jvmArgs.addAll(draft.extraJvmArgs());
+        applyProperties(draft, jvmArgs);
+        if (!added.isEmpty()) {
+            appendClasspath(jvmArgs, added);
+        }
+        List<String> programArgs = new ArrayList<>(base.programArgs());
+        programArgs.addAll(draft.extraProgramArgs());
+        return new LaunchPlan(jvmArgs, base.mainClass(), programArgs, base.workingDirectory(),
+                classpath, base.modulePath(), base.natives());
+    }
+
+    private static void appendClasspath(List<String> jvmArgs, List<Path> added) {
+        String joined = join(added);
+        for (int i = 0; i + 1 < jvmArgs.size(); i++) {
+            String arg = jvmArgs.get(i);
+            if ("-cp".equals(arg) || "-classpath".equals(arg) || "--class-path".equals(arg)) {
+                jvmArgs.set(i + 1, jvmArgs.get(i + 1) + java.io.File.pathSeparator + joined);
+                return;
+            }
+        }
+        jvmArgs.add("-cp");
+        jvmArgs.add(joined);
     }
 
     private static void applyProperties(LaunchDraft draft, List<String> jvmArgs) {
-        draft.properties().forEach((key, value) -> jvmArgs.add("-D" + key + "=" + value));
+        draft.properties().forEach((key, value) -> {
+            String prefix = "-D" + key + "=";
+            boolean exists = jvmArgs.stream().anyMatch(arg -> arg.startsWith(prefix));
+            if (!exists) {
+                jvmArgs.add(prefix + value);
+            }
+        });
     }
 
     private static String drafts(LaunchDraft draft) {
@@ -506,7 +577,8 @@ public final class LaunchPlanner {
         }
     }
 
-    private Path resolveOptional(String group, String artifact, String version) {        if (version == null || version.isBlank()) {
+    private Path resolveOptional(String group, String artifact, String version) {
+        if (version == null || version.isBlank()) {
             return null;
         }
         MclhrLibrary library = new MclhrLibrary(group, artifact, version, null, null, true);

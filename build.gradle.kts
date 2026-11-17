@@ -3,7 +3,7 @@ plugins {
 }
 
 group = "com.hibernet"
-version = "2.0.0"
+version = "2.1.0"
 
 dependencies {
     implementation(project(":ld-spi"))
@@ -46,6 +46,8 @@ tasks.register("buildDrivers") {
     group = "build"
     description = "构建全部加载器驱动（独立 jar）"
     dependsOn(":drivers:fabric:jar")
+    dependsOn(":drivers:forge:jar")
+    dependsOn(":drivers:neoforge:jar")
 }
 
 tasks.named("build") {
