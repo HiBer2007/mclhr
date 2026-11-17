@@ -8,7 +8,7 @@ import java.nio.file.Path;
  *
  * <p>文件名规则：{@code group_artifact_version[-classifier].jar}，例如
  * {@code org_openjfx_javafx-base_17.0.13-win.jar}。这一布局与 Lunar
- * {@code ichormodule-libs} 以及 FLFHMCL 的 {@code .flfhmcl/libraries} 一致。</p>
+ * {@code ichormodule-libs} 以及常见的启动器共享库目录一致。</p>
  */
 public final class FlatStore implements MclhrStore {
     private final Path directory;

@@ -5,7 +5,7 @@ import java.nio.file.Path;
 import java.util.List;
 
 /**
- * 兼容入口（旧版 FLFHMCL Agent 使用）。
+ * 兼容入口（旧版 agent 使用）。
  *
  * <p>新代码请直接使用 {@link Mclhr}；这里保留静态方法只是为了避免破坏已有调用方。</p>
  */

@@ -40,7 +40,7 @@ import java.util.jar.JarFile;
  * 对 Forge 1.17–1.21 这类「Bootstraplauncher + JPMS」的加载器尤其有用。</p>
  *
  * <p>agent 只做「把启动器算好的结果塞进 JVM」，不做类变换；
- * 需要字节码改写时由上层 agent（如 FLFHMCL）串联。</p>
+ * 需要字节码改写时由上层 agent 串联。</p>
  */
 public final class MclhrAgent {
     private static final String PREFIX = "[mclhr-agent] ";
