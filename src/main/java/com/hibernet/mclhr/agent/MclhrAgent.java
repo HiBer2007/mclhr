@@ -84,7 +84,8 @@ public final class MclhrAgent {
      */
     private static AgentPlan applyDrivers(AgentPlan plan) {
         String drivers = System.getProperty("mclhr.drivers", "").trim();
-        if (drivers.isEmpty()) {
+        boolean disabled = Boolean.parseBoolean(System.getProperty("mclhr.noDrivers", "false"));
+        if (drivers.isEmpty() && disabled) {
             return plan;
         }
         List<Path> directories = new ArrayList<>();
@@ -94,7 +95,10 @@ public final class MclhrAgent {
             }
         }
         try {
-            DriverRegistry registry = DriverRegistry.load(directories);
+            // 没有显式目录时使用 core jar 内嵌驱动（与 CLI 默认一致）
+            DriverRegistry registry = directories.isEmpty()
+                    ? DriverRegistry.loadBundled()
+                    : DriverRegistry.load(directories);
             if (!registry.bus().handles(ApplyJvm.class)) {
                 return plan;
             }

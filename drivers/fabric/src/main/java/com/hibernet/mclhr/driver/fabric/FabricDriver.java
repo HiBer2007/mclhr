@@ -31,7 +31,7 @@ public final class FabricDriver implements Driver {
 
     @Override
     public DriverDescriptor descriptor() {
-        return DriverDescriptor.of("fabric", "Fabric Loader", "2.1.0", 100,
+        return DriverDescriptor.of("fabric", "Fabric Loader", "2.2.0", 100,
                 "Fabric/Quilt：Knot 主类、intermediary、fabric.gameJarPath、fabric.addMods");
     }
 

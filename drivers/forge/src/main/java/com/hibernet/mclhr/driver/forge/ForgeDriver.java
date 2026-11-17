@@ -27,7 +27,7 @@ public final class ForgeDriver implements Driver {
 
     @Override
     public DriverDescriptor descriptor() {
-        return DriverDescriptor.of("forge", "MinecraftForge", "2.1.0", 90,
+        return DriverDescriptor.of("forge", "MinecraftForge", "2.2.0", 90,
                 "Forge：libraryDirectory、额外 mod 目录结论（Forge 无 fml.modFolders）");
     }
 

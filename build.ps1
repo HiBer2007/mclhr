@@ -76,6 +76,8 @@ if ($RunTests) {
     if ($LASTEXITCODE -ne 0) { throw "mc self-test failed" }
     & $java -cp "$classes;$testClasses" com.hibernet.mclhr.bus.BusSelfTest
     if ($LASTEXITCODE -ne 0) { throw "bus self-test failed" }
+    & $java -cp "$classes;$testClasses" com.hibernet.mclhr.ext.minecraft.CatalogSelfTest
+    if ($LASTEXITCODE -ne 0) { throw "catalog self-test failed" }
 }
 
 $manifest = Join-Path $out "MANIFEST.MF"
@@ -89,4 +91,20 @@ Set-Content -Path $manifest -Encoding ASCII -Value @(
 & $jar --create --file (Join-Path $out "mclhr.jar") --manifest $manifest -C $classes .
 if ($LASTEXITCODE -ne 0) { throw "jar failed" }
 
-Write-Host "built: $(Join-Path $out 'mclhr.jar')"
+# 内嵌驱动：mclhr/drivers/*.jar + index.txt（没有外部驱动时默认使用）
+$bundle = Join-Path $out "bundled"
+Remove-Item $bundle -Recurse -Force -ErrorAction SilentlyContinue
+$bundleDrivers = Join-Path $bundle "mclhr\drivers"
+New-Item -ItemType Directory -Force $bundleDrivers | Out-Null
+$bundledNames = @()
+foreach ($driverJar in Get-ChildItem $driverJars -Filter *.jar | Sort-Object Name) {
+    Copy-Item $driverJar.FullName $bundleDrivers
+    $bundledNames += $driverJar.Name
+}
+if ($bundledNames.Count -gt 0) {
+    Set-Content -Path (Join-Path $bundleDrivers "index.txt") -Value $bundledNames -Encoding ASCII
+    & $jar --update --file (Join-Path $out "mclhr.jar") -C $bundle .
+    if ($LASTEXITCODE -ne 0) { throw "bundle jar failed" }
+}
+
+Write-Host "built: $(Join-Path $out 'mclhr.jar')（内嵌 $($bundledNames.Count) 个驱动）"

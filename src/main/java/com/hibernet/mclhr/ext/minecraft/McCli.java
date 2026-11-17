@@ -50,9 +50,15 @@ public final class McCli {
             return 1;
         }
         String command = args[0];
+        int start = 1;
+        // mc mods sync 作为 mods 的子命令
+        if ("mods".equals(command) && args.length > 1 && "sync".equals(args[1])) {
+            command = "sync";
+            start = 2;
+        }
         Options options = new Options();
         try {
-            options.parse(args, 1);
+            options.parse(args, start);
         } catch (McException e) {
             System.err.println("mclhr mc: " + e.getMessage());
             return 2;
@@ -67,10 +73,11 @@ public final class McCli {
                 case "run" -> run(options);
                 case "check" -> check(options);
                 case "drivers" -> drivers(options);
+                case "sync" -> modsSync(options);
                 case "mods" -> mods(options);
                 case "doctor" -> doctor(options);
                 case "version" -> {
-                    System.out.println("mclhr-mc 0.3.0");
+                    System.out.println("mclhr-mc " + com.hibernet.mclhr.MclhrCli.version());
                     yield 0;
                 }
                 case "--help", "-h", "help" -> {
@@ -103,6 +110,7 @@ public final class McCli {
     }
 
     private static int plan(Options options) throws McException {
+        materialize(options);
         LaunchPlanner planner = planner(options);
         LaunchRequest request = request(options);
 
@@ -144,6 +152,7 @@ public final class McCli {
      * 自动化测试。</p>
      */
     private static int run(Options options) throws McException {
+        materialize(options);
         LaunchPlanner planner = planner(options);
         PlanResult result = planner.planDetailed(request(options));
         for (String warning : result.warnings()) {
@@ -167,10 +176,20 @@ public final class McCli {
                 throw new McException("创建 agent 计划文件失败", e);
             }
             command.add("-javaagent:" + options.agent + "=" + planFile);
-            List<Path> directories = driverDirectories(options);
-            if (!directories.isEmpty()) {
-                command.add("-Dmclhr.drivers=" + String.join(java.io.File.pathSeparator,
-                        directories.stream().map(Path::toString).toList()));
+            if (options.noDrivers) {
+                command.add("-Dmclhr.noDrivers=true");
+            } else {
+                List<Path> directories = new ArrayList<>(options.driverDirectories);
+                if (directories.isEmpty()) {
+                    Path instanceDrivers = options.instance().resolve(".mclhr").resolve("drivers");
+                    if (Files.isDirectory(instanceDrivers)) {
+                        directories.add(instanceDrivers);
+                    }
+                }
+                if (!directories.isEmpty()) {
+                    command.add("-Dmclhr.drivers=" + String.join(java.io.File.pathSeparator,
+                            directories.stream().map(Path::toString).toList()));
+                }
             }
             command.addAll(moduleArguments(plan.jvmArgs()));
             if (plan.mainClass() != null) {
@@ -333,26 +352,32 @@ public final class McCli {
         }
         options.extraJvm.forEach(request::addJvmArg);
         options.extraProgram.forEach(request::addProgramArg);
-        options.modDirectories.forEach(request::addModDirectory);
+        if (!options.materialize) {
+            options.modDirectories.forEach(request::addModDirectory);
+        }
         request.checkIntegrity(!options.noCheck).deepCheck(options.deepCheck);
         return request;
     }
 
     private static LaunchPlanner planner(Options options) throws McException {
-        List<Path> directories = driverDirectories(options);
-        DriverRegistry registry = directories.isEmpty() ? null : RegistryHolder.load(directories);
+        DriverRegistry registry = registryOrNull(options);
         return registry == null
                 ? new LaunchPlanner(options.instance())
                 : new LaunchPlanner(options.instance(), registry);
     }
 
     private static DriverRegistry registry(Options options) throws McException {
-        return RegistryHolder.load(driverDirectories(options));
+        DriverRegistry registry = registryOrNull(options);
+        return registry == null ? RegistryHolder.empty() : registry;
     }
 
-    private static List<Path> driverDirectories(Options options) throws McException {
+    /**
+     * 驱动来源优先级：显式 {@code --drivers} → {@code <instance>/.mclhr/drivers}
+     * → core jar 内嵌驱动 → 内置 fallback（{@code --no-drivers}）。
+     */
+    private static DriverRegistry registryOrNull(Options options) throws McException {
         if (options.noDrivers) {
-            return List.of();
+            return null;
         }
         List<Path> directories = new ArrayList<>(options.driverDirectories);
         if (directories.isEmpty()) {
@@ -361,7 +386,10 @@ public final class McCli {
                 directories.add(instanceDrivers);
             }
         }
-        return directories;
+        if (!directories.isEmpty()) {
+            return RegistryHolder.load(directories);
+        }
+        return RegistryHolder.bundled();
     }
 
     /** 驱动加载的薄封装，把 DriverException 转成 McException。 */
@@ -376,9 +404,22 @@ public final class McCli {
                 throw new McException("驱动加载失败: " + e.getMessage(), e);
             }
         }
+
+        static DriverRegistry bundled() throws McException {
+            try {
+                return DriverRegistry.loadBundled();
+            } catch (DriverException e) {
+                throw new McException("内嵌驱动加载失败: " + e.getMessage(), e);
+            }
+        }
+
+        static DriverRegistry empty() throws McException {
+            return load(List.of());
+        }
     }
 
     private static int check(Options options) throws McException {
+        materialize(options);
         LaunchPlanner planner = planner(options);
         PlanResult result = planner.planDetailed(request(options).checkIntegrity(false));
         for (String warning : result.warnings()) {
@@ -393,19 +434,105 @@ public final class McCli {
         return report.ok() ? 0 : 1;
     }
 
+    /** {@code --materialize}：先把外部 mod 目录物化进 mods/，再按普通实例启动。 */
+    private static void materialize(Options options) throws McException {
+        if (!options.materialize) {
+            return;
+        }
+        ModCatalog.Report report = ModCatalog.sync(options.instance(),
+                ModCatalog.sources(options.instance(), options.modDirectories,
+                        ModCatalog.Mode.parse(options.catalogMode)),
+                false, options.prune);
+        System.err.print(report.describe());
+        if (!report.ok()) {
+            throw new McException("模组物化存在冲突，详见上方报告");
+        }
+    }
+
+    private static int modsSync(Options options) throws McException {
+        ModCatalog.Report report = ModCatalog.sync(options.instance(),
+                ModCatalog.sources(options.instance(), options.modDirectories,
+                        ModCatalog.Mode.parse(options.catalogMode)),
+                options.dryRun, options.prune);
+        System.out.print(report.describe());
+        return report.ok() ? 0 : 1;
+    }
+
     private static int drivers(Options options) throws McException {
         DriverRegistry registry = registry(options);
         if (registry.drivers().isEmpty()) {
-            System.out.println("没有加载任何驱动（使用 --drivers <dir> 指定驱动目录）");
+            System.out.println("没有加载任何驱动（--drivers <dir> 指定目录；core 未内嵌驱动）");
             return 0;
         }
-        System.out.printf("%-16s %-10s %-10s %-28s %s%n", "ID", "VERSION", "PRIORITY", "JAR", "NAME");
+        if (options.driversWrite != null) {
+            writeHashes(registry, options.driversWrite);
+            return 0;
+        }
+        if (options.driversVerify != null) {
+            return verifyHashes(registry, options.driversVerify);
+        }
+        System.out.printf("%-14s %-8s %-8s %-10s %-14s %s%n",
+                "ID", "VERSION", "PRIORITY", "SIZE", "SHA256", "NAME / JAR");
         for (DriverRegistry.DriverInfo info : registry.drivers()) {
-            System.out.printf("%-16s %-10s %-10s %-28s %s%n",
-                    info.id(), info.version(), info.priority(), info.jar(), info.name());
+            System.out.printf("%-14s %-8s %-8d %-10d %-14s %s (%s)%n",
+                    info.id(), info.version(), info.priority(), info.size(),
+                    info.sha256().substring(0, 14), info.name(), info.jar());
         }
         System.out.println("处理器总数: " + registry.handlerCount());
         return 0;
+    }
+
+    private static void writeHashes(DriverRegistry registry, Path file) throws McException {
+        StringBuilder out = new StringBuilder();
+        for (DriverRegistry.DriverInfo info : registry.drivers()) {
+            out.append(info.sha256()).append("  ").append(info.jar()).append('\n');
+        }
+        try {
+            Files.writeString(file, out.toString());
+        } catch (IOException e) {
+            throw new McException("写入驱动校验文件失败: " + file, e);
+        }
+        System.out.println("已写入 " + registry.drivers().size() + " 个驱动的 SHA-256: " + file);
+    }
+
+    private static int verifyHashes(DriverRegistry registry, Path file) throws McException {
+        Map<String, String> expected = new java.util.LinkedHashMap<>();
+        try {
+            for (String line : Files.readAllLines(file)) {
+                String value = line.trim();
+                if (value.isEmpty() || value.startsWith("#")) {
+                    continue;
+                }
+                String[] parts = value.split("\\s+", 2);
+                if (parts.length == 2) {
+                    expected.put(parts[1].trim(), parts[0].toLowerCase(java.util.Locale.ROOT));
+                }
+            }
+        } catch (IOException e) {
+            throw new McException("读取驱动校验文件失败: " + file, e);
+        }
+        int failures = 0;
+        for (DriverRegistry.DriverInfo info : registry.drivers()) {
+            String want = expected.remove(info.jar());
+            if (want == null) {
+                System.out.println("  [EXTRA] " + info.jar() + "（校验文件里没有）");
+                continue;
+            }
+            if (want.equalsIgnoreCase(info.sha256())) {
+                System.out.println("  [OK] " + info.jar());
+            } else {
+                failures++;
+                System.out.println("  [MISMATCH] " + info.jar() + "\n      期望 " + want
+                        + "\n      实际 " + info.sha256());
+            }
+        }
+        for (String missing : expected.keySet()) {
+            failures++;
+            System.out.println("  [MISSING] " + missing);
+        }
+        System.out.println(failures == 0 ? "驱动校验通过: " + registry.drivers().size() + " 个"
+                : "驱动校验失败: " + failures + " 项");
+        return failures == 0 ? 0 : 1;
     }
 
     private static String toJson(LaunchPlan plan, Path java) {
@@ -486,19 +613,27 @@ public final class McCli {
                                   [--print command|argfile|bat|desc|json|agent] [--out <file>]
                                   [--java <exe>] [--game-dir <dir>] [--natives <dir>]
                                   [--platform windows|linux|osx] [--verbose]
-                                  [--drivers <dir> ...] [--mod-dir <dir> ...]
-                                  [--no-check] [--deep]
+                                  [--drivers <dir> ...] [--no-drivers]
+                                  [--mod-dir <dir> ...] [--materialize] [--mode link|copy|symlink]
+                                  [--prune] [--no-check] [--deep]
                                   [--extra-jvm <arg> ...] [--extra-arg <arg> ...]
                                   [--feature <name>=<true|false> ...] [--placeholder <k>=<v> ...]
                   mclhr mc run    --instance <dir> [--version <id>] [--side client|server]
                                   [--java <exe>] [--extra-arg <arg> ...] [--stop-on <text> ...]
                                   [--timeout <seconds>] [--no-stop] [--agent <mclhr.jar>]
-                                  [--drivers <dir> ...] [--no-check] [--deep] [--verbose]
+                                  [--drivers <dir> ...] [--no-drivers]
+                                  [--mod-dir <dir> ...] [--materialize] [--mode link|copy|symlink]
+                                  [--prune] [--no-check] [--deep] [--verbose]
                   mclhr mc check  --instance <dir> [--version <id>] [--side client|server]
-                                  [--drivers <dir> ...] [--deep]
-                  mclhr mc drivers --drivers <dir> ...
+                                  [--drivers <dir> ...] [--no-drivers] [--deep]
+                  mclhr mc drivers --drivers <dir> ... [--write-hashes <file> | --verify <file>]
+                  mclhr mc mods sync --instance <dir> [--mod-dir <dir> ...]
+                                  [--mode link|copy|symlink] [--prune] [--dry-run]
                   mclhr mc mods   --instance <dir> [--mods <dir>]
                   mclhr mc doctor --instance <dir> [--mods <dir>]
+
+                驱动默认使用 core jar 内嵌的三个驱动；--drivers 覆盖，--no-drivers 用内置 fallback。
+                外部 mod 目录默认交给驱动（Fabric/NeoForge）；--materialize 会先物化到 mods/（Forge 需要）。
                 """);
     }
 
@@ -525,6 +660,12 @@ public final class McCli {
         private boolean noCheck;
         private boolean deepCheck;
         private boolean noDrivers;
+        private boolean materialize;
+        private String catalogMode = "link";
+        private boolean prune;
+        private boolean dryRun;
+        private Path driversWrite;
+        private Path driversVerify;
         private final List<String> stopOn = new ArrayList<>(List.of("Done ("));
         private int timeoutSeconds = 180;
         private boolean noStop;
@@ -548,6 +689,12 @@ public final class McCli {
                     case "--mod-dir" -> modDirectories.add(Path.of(value(args, ++i, arg)));
                     case "--no-check" -> noCheck = true;
                     case "--deep" -> deepCheck = true;
+                    case "--materialize" -> materialize = true;
+                    case "--mode" -> catalogMode = value(args, ++i, arg);
+                    case "--prune" -> prune = true;
+                    case "--dry-run" -> dryRun = true;
+                    case "--write-hashes" -> driversWrite = Path.of(value(args, ++i, arg));
+                    case "--verify" -> driversVerify = Path.of(value(args, ++i, arg));
                     case "--verbose" -> verbose = true;
                     case "--platform" -> platform = value(args, ++i, arg).toLowerCase(Locale.ROOT);
                     case "--print" -> printMode = value(args, ++i, arg).toLowerCase(Locale.ROOT);

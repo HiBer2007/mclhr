@@ -65,6 +65,24 @@ mclhr (core)     总线实现、驱动注册与隔离、完整性检查、ext.mi
 
 Fabric 的目录、NeoForge 的 jar 列表均已用真实服务端验证（见 `docs/MCLHR-MINECRAFT.md` §7）。
 
+## mod 目录 catalog
+
+`ModCatalog` 是「物化视图」：把任意来源目录投影到 `<instance>/mods/`，
+解决 Forge 这类只扫描固定位置的加载器。
+
+- 来源：`mods.json` + CLI 目录，优先级降序，先到先得；
+- 方式：硬链接（默认）→ 失败退回复制；`copy` / `symlink` 可选；
+- 去重：同名先到先得；modId 重复保留第一个并记录（不报错，符合 D3）；
+- 状态：`.mclhr/materialized.json`（name / source / sha256 / mode）；
+- prune：只删自己创建且哈希未变的目标；用户改过的保留；
+- 幂等：同源同哈希 → `EXISTING`，不重写。
+
+## 驱动分发与校验
+
+- core jar 内嵌 `mclhr/drivers/*.jar` + `index.txt`；CLI / agent 默认加载内嵌驱动；
+- 顺序：`--drivers` → `<instance>/.mclhr/drivers` → 内嵌；`--no-drivers` 走内置 fallback；
+- 每个驱动记录 size + sha256，`mc drivers --write-hashes/--verify` 做清单校验。
+
 ## 驱动隔离
 
 - 每个驱动一个 `URLClassLoader`（child-first）。
@@ -105,7 +123,7 @@ Fabric 的目录、NeoForge 的 jar 列表均已用真实服务端验证（见 `
 
 ## 后续
 
-- [ ] 内置 `LoaderKind` fallback 退役（默认只走驱动；保留 `--no-drivers` 仅作逃生）
-- [ ] mod 目录 catalog（source / layer / 物化视图），把 Forge 的「无属性」场景做成一等公民
-- [ ] 驱动签名与 `mc drivers verify`
 - [ ] store 索引缓存、并行 SHA-1
+- [ ] catalog 的覆盖 / 禁用规则与启动器 UI 展示
+- [ ] 驱动真实签名（当前是 SHA-256 清单校验）
+- [ ] `ApplyJvm` 支持更多相位（例如客户端启动后的资源包注入）

@@ -24,6 +24,10 @@ mclhr-driver-forge      加载器驱动：libraryDirectory（Forge 无 fml.modFo
 mclhr-driver-neoforge   加载器驱动：libraryDirectory / fml.modFolders
 ```
 
+core jar 内嵌 `mclhr-ld-spi` 与三个驱动（`mclhr/drivers/*.jar` + `index.txt`），
+保证 `-javaagent:mclhr.jar` 单文件可用，并且**默认就走驱动**；
+内置的加载器分支只在 `--no-drivers` 时作为逃生路径。
+
 core jar 内嵌 `mclhr-ld-spi`，保证 `-javaagent:mclhr.jar` 单文件可用；
 驱动运行时由 core 的父类加载器提供契约类。
 
@@ -38,6 +42,10 @@ core jar 内嵌 `mclhr-ld-spi`，保证 `-javaagent:mclhr.jar` 单文件可用�
   驱动只能贡献数据、不能替换流程；
 - **额外 mod 目录**：`--mod-dir`，由驱动翻译成加载器认可的形态
   （Fabric `fabric.addMods` 目录、NeoForge `fml.modFolders` jar 列表；Forge 无等价属性）；
+- **mod 目录 catalog / 物化**：`mc mods sync` 把任意目录投影进 `mods/`
+  （硬链接 / 复制 / 符号链接，优先级 + 去重 + 状态文件 + prune），
+  让 Forge 这类只认 `mods/` 的加载器也能从外部目录取模组；
+- **驱动校验**：`mc drivers --write-hashes` / `--verify`（SHA-256 清单）；
 - **驱动隔离**：每个驱动独立 ClassLoader（child-first），父加载器只暴露 `com.hibernet.mclhr.ld.*` 与 JDK；
 - **完整性预检**：`mc check`，只报缺失 / 重复 / 损坏，不解析依赖；
 - **日志**：内置 `MclhrLog`；宿主可桥接任意日志框架；classpath 有 SLF4J 时自动桥接，
@@ -100,13 +108,19 @@ java -jar mclhr.jar mc doctor --instance <dir>
 
 # 驱动
 java -jar mclhr.jar mc drivers --drivers <dir>
+java -jar mclhr.jar mc drivers --verify drivers.sha256
 java -jar mclhr.jar mc plan    --instance <dir> --side server --drivers <dir>
 java -jar mclhr.jar mc run     --instance <dir> --side server --drivers <dir> \
      --mod-dir <dir> --no-check
+
+# 外部 mod 目录 → mods/（Forge 需要；其他加载器可用 --mod-dir 直接交给驱动）
+java -jar mclhr.jar mc mods sync --instance <dir> --mod-dir <dir> --mode link --prune
+java -jar mclhr.jar mc run       --instance <dir> --side server --mod-dir <dir> --materialize
 ```
 
 `--store` / `--drivers` / `--mod-dir` 可重复，顺序即优先级；`--allow-missing` 跳过缺失库。
-不传 `--drivers` 时，会自动使用 `<instance>/.mclhr/drivers`（若存在）；`--no-drivers` 强制内置 fallback。
+不传 `--drivers` 时依次尝试 `<instance>/.mclhr/drivers` → core 内嵌驱动；
+`--no-drivers` 强制内置 fallback。
 
 ## 驱动矩阵
 
@@ -117,6 +131,40 @@ java -jar mclhr.jar mc run     --instance <dir> --side server --drivers <dir> \
 | Forge 1.17–26.x | `libraryDirectory` | 同左 | ❌ 无等价属性（只能物化到 `mods/`） |
 
 驱动也可以只做「观察者」：例如 Forge 驱动在收到额外 mod 目录时会明确告警，而不是静默忽略。
+
+## mod 目录 catalog（物化视图）
+
+Forge 只扫描 `mods/`，而启动器希望模组可以来自任意目录。`mc mods sync` 把这些目录投影进 `mods/`：
+
+| 特性 | 行为 |
+| --- | --- |
+| 来源 | `<instance>/.mclhr/mods.json` + `--mod-dir`（可重复）；优先级高的先投影，先到先得 |
+| 方式 | `link`（默认，硬链接，跨卷/不支持时退回复制）/ `copy` / `symlink` |
+| 去重 | 同名 jar：先到先得并告警；modId 重复：保留第一个并记录（不报错） |
+| 状态 | `.mclhr/materialized.json`；只清理 mclhr 自己创建的文件 |
+| prune | `--prune` 删除来源已消失的条目；被用户改过的文件保留并告警 |
+| dry-run | `--dry-run` 只报告计划，不落盘 |
+
+`--materialize` 让 `plan` / `run` 先做一次同步，再按普通实例启动。
+
+```json
+{
+  "sources": [
+    { "path": "D:/shared-mods", "mode": "link", "priority": 100 },
+    { "path": "../mods-archive", "mode": "copy", "priority": 10 }
+  ]
+}
+```
+
+## 驱动校验
+
+```bash
+java -jar mclhr.jar mc drivers --write-hashes drivers.sha256
+java -jar mclhr.jar mc drivers --verify drivers.sha256
+```
+
+清单格式为 `sha256  jar 名`（与 `sha256sum` 一致）；`--verify` 逐项输出
+`OK / MISMATCH / MISSING / EXTRA`，失败时退出码 1。
 
 ## 日志
 

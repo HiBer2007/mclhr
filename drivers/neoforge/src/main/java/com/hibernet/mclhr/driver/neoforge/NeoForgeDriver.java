@@ -33,7 +33,7 @@ public final class NeoForgeDriver implements Driver {
 
     @Override
     public DriverDescriptor descriptor() {
-        return DriverDescriptor.of("neoforge", "NeoForge", "2.1.0", 90,
+        return DriverDescriptor.of("neoforge", "NeoForge", "2.2.0", 90,
                 "NeoForge：libraryDirectory、fml.modFolders（额外 mod 目录展开为 jar）");
     }
 

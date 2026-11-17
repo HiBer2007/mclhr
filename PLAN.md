@@ -1,7 +1,7 @@
 # mclhr 2.0 计划：加载器驱动（loader-driver）架构
 
-> 状态：**v0 / v1 已完成**（2026-11，2.1.0），v2 待启动
-> 目标版本：`mclhr 2.1.0` / `mclhr-ld-spi 2.1.0`
+> 状态：**v0 / v1 / v2 已完成**（2026-11，2.2.0）
+> 目标版本：`mclhr 2.2.0` / `mclhr-ld-spi 2.2.0`
 > 关联文档：`README.md`、`DESIGN.md`、`../docs/MCLHR-MINECRAFT.md`
 
 ## 1. 定位（不变）
@@ -126,20 +126,32 @@ core jar 内嵌 `ld-spi` 类，保证 `-javaagent:mclhr.jar` 单文件可用；
   驱动对 `--mod-dir` 明确告警「只能物化到 mods/」，不静默忽略。
 - 属性去重：驱动补充的 `-Dkey=value` 若命令行已有同名属性则不重复添加。
 
-### v2
-- 驱动签名、`mc drivers verify`
-- mod 目录 catalog（source / layer / 物化视图），为 Forge 的物化提供一等公民
-- 内置 `LoaderKind` fallback 退役（默认只走驱动）
+### v2（已完成，2.2.0）
+- [x] mod 目录 catalog / 物化视图：`mc mods sync`、`--materialize`、link/copy/symlink、
+      优先级、同名/重复 id 处理、状态文件、`--prune`、`--dry-run`
+- [x] 驱动校验：size + SHA-256、`mc drivers --write-hashes/--verify`
+- [x] 内嵌驱动：core jar 打包三个驱动（`mclhr/drivers/*.jar` + `index.txt`），
+      CLI 与 agent 默认使用；内置 `LoaderKind` 分支降级为 `--no-drivers` 逃生
+- [x] 验收：`build.ps1 -RunTests`（5 个自测）；无头矩阵 **14/14 通过**
+
+### v2 实施记录（2026-11）
+- catalog：Forge 1.20.1 外部目录 → 硬链接进 `mods/` → JarJar 嵌套库正常解析（实跑）。
+- 状态文件 `.mclhr/materialized.json`；prune 只删哈希未变的、由 mclhr 创建的目标；
+  用户改过的文件保留并告警；重复 modId 保留第一个（不做强处理）。
+- 驱动默认：`--drivers` → `<instance>/.mclhr/drivers` → 内嵌；`--no-drivers` → 内置 fallback
+  （矩阵新增 `forge-1.20.1-builtin` 验证逃生路径）。
+- 驱动校验：内嵌驱动解压后同样计算 SHA-256，清单格式 `sha256  jar 名`。
 
 ## 8. 验收标准
 
-- `mclhr` / `mclhr-ld-spi` / 三个驱动均为 `2.1.0`；
-- `build.ps1 -RunTests` 通过（`SelfTest` / `LoaderSelfTest` / `McSelfTest` / `BusSelfTest`）；
-- `scripts/verify-mclhr-minecraft.ps1` 12/12 通过
-  （Fabric / Connector / Forge / NeoForge / 驱动 / agent+驱动 / 外部 mod 目录）；
+- `mclhr` / `mclhr-ld-spi` / 三个驱动均为 `2.2.0`；
+- `build.ps1 -RunTests` 通过（`SelfTest` / `LoaderSelfTest` / `McSelfTest` /
+  `BusSelfTest` / `CatalogSelfTest`）；
+- `scripts/verify-mclhr-minecraft.ps1` 14/14 通过
+  （Fabric / Connector / Forge / NeoForge / 驱动 / agent+驱动 / 外部 mod 目录 / 物化 / 内置 fallback）；
 - 驱动隔离可验证：驱动被隔离加载、只看到 `ld-spi` 契约；
 - 预检可验证：重复类 / 损坏 jar / 主类缺失都能报错，平台分类 jar 不误报；
-- 额外 mod 目录可验证：Fabric 目录与 NeoForge jar 列表均能真实加载；
+- 额外 mod 目录可验证：Fabric 目录、NeoForge jar 列表、Forge 物化都能真实加载；
 - 文档：`README.md`、`DESIGN.md`、`../docs/MCLHR-MINECRAFT.md` 同步。
 
 ## 9. 风险
