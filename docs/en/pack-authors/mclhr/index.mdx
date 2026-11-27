@@ -1,0 +1,121 @@
+---
+title: mclhr Modpack Author Guide
+description: Instance layout, multi-store resolution, launch manifests, drivers, mod materialization, servers, and packaging.
+audience: pack-authors
+package: mclhr
+version: 2.2.0
+toc: true
+---
+
+mclhr separates a modpack's libraries, launch plan, and loader differences from launcher code. Pack authors need to understand instance layout, store priority, launch manifests, and drivers to build portable, verifiable packs.
+
+> 📷 Suggested image: instance directory tree and multi-store priority diagram. (image pending)
+
+## 1. Instance layout
+
+```text
+<instance>/
+├─ libraries/            instance libraries (Maven layout)
+├─ shared-libraries/     shared flat store
+├─ versions/             version JSON
+├─ mods/                 mods
+└─ mclhr.json            optional manifest
+```
+
+Flat store naming:
+
+```text
+group_artifact_version[-classifier].jar
+```
+
+Maven store naming:
+
+```text
+group/path/artifact/version/artifact-version.jar
+```
+
+## 2. Multiple stores
+
+```java
+Mclhr mclhr = Mclhr.builder()
+    .store(Path.of("instance-libraries"))
+    .maven(Path.of("instance/libraries"))
+    .store(Path.of("shared-libraries"))
+    .build();
+```
+
+Priority follows insertion order; the first hit wins. Shared stores suit reuse across instances; instance stores suit version pinning.
+
+## 3. Launch manifests
+
+`mclhr.json`/version JSON describe:
+
+- main class;
+- library coordinates;
+- arguments;
+- rules;
+- natives;
+- inheritsFrom;
+- installer args.
+
+`inheritsFrom` inherits a parent version; override fields explicitly rather than relying on implicit merging.
+
+## 4. Drivers
+
+- Fabric: Knot, intermediary, `fabric.addMods`;
+- Forge: `libraryDirectory`, no `fml.modFolders`;
+- NeoForge: `libraryDirectory` / `fml.modFolders`.
+
+Drivers are jars mounted on the typed bus. Packs should pin driver versions and verify SHA-256.
+
+## 5. Mod directories
+
+Forge only reads `mods/`; other loaders can pass `--mod-dir` directly to the driver. To project an external directory into `mods/`:
+
+```bash
+java -jar mclhr.jar mc mods sync --instance <dir> --mod-dir <dir> --mode link --prune
+```
+
+Modes: hard link, copy, symlink. `--prune` removes entries that no longer exist; a state file prevents duplicates.
+
+## 6. Client and server
+
+- `--side client` / `--side server` produce different plans;
+- do not include client-only mods on servers;
+- check `rules` for os/arch conditions;
+- append server arguments with `--extra-arg`.
+
+## 7. Packaging
+
+- pin the Java requirement;
+- provide libraries or a first-run manifest;
+- include drivers and SHA-256;
+- use relative paths in launch scripts;
+- handle Chinese paths as UTF-8;
+- record the mclhr version.
+
+## 8. Test matrix
+
+| Scenario | Check |
+|---|---|
+| Clean instance | plan/run succeeds |
+| Missing library | check reports it |
+| Duplicate library | check reports duplicates |
+| Corrupt driver | verify fails |
+| Multiple stores | priority matches expectation |
+| Chinese path | resolution/launch works |
+| Server | no client-only mods |
+
+## 9. Troubleshooting
+
+| Symptom | Cause | Action |
+|---|---|---|
+| Library not found | Wrong store/coordinate | Check naming and priority |
+| Main-class error | Version JSON/driver mismatch | Align versions |
+| Mod not loaded | Loader does not recognize directory | Use `--mod-dir` or sync |
+| Driver isolation failure | Parent loader exposes too much | Inspect driver packaging |
+| JavaFX missing | Not prepared | Run the javafx subcommand |
+
+> 📷 Suggested image: `mc mods sync` before/after comparison of the mods directory and state file. (image pending)
+
+> mclhr does not solve dependencies, remap, or apply Mixins; those belong to the loader.

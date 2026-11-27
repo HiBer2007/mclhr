@@ -1,0 +1,121 @@
+---
+title: mclhr 整合包作者指南
+description: 实例布局、多 store、启动清单、驱动、mod 目录物化、服务端与打包。
+audience: pack-authors
+package: mclhr
+version: 2.2.0
+toc: true
+---
+
+mclhr 把整合包的“库、启动计划、加载器差异”从启动器代码里拆出来。整合包作者需要理解实例布局、store 优先级、启动清单和驱动，才能做出可移植、可校验的包。
+
+> 📷 配图建议：实例目录树与 multi-store 优先级图。（待补图）
+
+## 一、实例布局
+
+```text
+<instance>/
+├─ libraries/            实例库（Maven 布局）
+├─ shared-libraries/     共享扁平仓
+├─ versions/             版本 JSON
+├─ mods/                 模组
+└─ mclhr.json            可选清单
+```
+
+扁平仓命名：
+
+```text
+group_artifact_version[-classifier].jar
+```
+
+Maven 仓命名：
+
+```text
+group/path/artifact/version/artifact-version.jar
+```
+
+## 二、多 store
+
+```java
+Mclhr mclhr = Mclhr.builder()
+    .store(Path.of("instance-libraries"))
+    .maven(Path.of("instance/libraries"))
+    .store(Path.of("shared-libraries"))
+    .build();
+```
+
+优先级按加入顺序；先找到的优先。共享库适合多个实例复用，实例库适合锁定版本。
+
+## 三、启动清单
+
+`mclhr.json`/版本 JSON 描述：
+
+- 主类；
+- 库坐标；
+- 参数；
+- rules；
+- natives；
+- inheritsFrom；
+- 安装器 args。
+
+`inheritsFrom` 用于继承父版本；覆盖字段要明确，不要依赖隐式合并。
+
+## 四、驱动
+
+- Fabric：Knot、intermediary、`fabric.addMods`；
+- Forge：`libraryDirectory`，无 `fml.modFolders`；
+- NeoForge：`libraryDirectory` / `fml.modFolders`。
+
+驱动以 jar 形式提供，挂在类型化总线上。整合包应锁定驱动版本并校验 SHA-256。
+
+## 五、mod 目录
+
+Forge 只认 `mods/`；其他加载器可用 `--mod-dir` 直接交给驱动。需要把外部目录投影到 `mods/` 时：
+
+```bash
+java -jar mclhr.jar mc mods sync --instance <dir> --mod-dir <dir> --mode link --prune
+```
+
+模式：硬链接/复制/符号链接；`--prune` 清理不再存在的条目；使用状态文件避免重复。
+
+## 六、客户端与服务端
+
+- `--side client` / `--side server` 生成不同计划；
+- 服务端不要包含客户端专属模组；
+- 检查 `rules` 中的 os/arch 条件；
+- 服务器启动参数用 `--extra-arg` 追加。
+
+## 七、打包
+
+- 固定 Java 版本要求；
+- 提供库或首次下载清单；
+- 附带驱动与 SHA-256；
+- 启动脚本使用相对路径；
+- 中文路径按 UTF-8 处理；
+- 记录 mclhr 版本。
+
+## 八、测试矩阵
+
+| 场景 | 检查 |
+|---|---|
+| 干净实例 | plan/run 成功 |
+| 缺库 | check 明确报告 |
+| 重复库 | check 报告重复 |
+| 驱动损坏 | verify 失败 |
+| 多 store | 优先级符合预期 |
+| 中文路径 | 解析/启动正常 |
+| 服务端 | 无客户端 mod |
+
+## 九、故障排查
+
+| 现象 | 原因 | 处理 |
+|---|---|---|
+| 库找不到 | store/坐标错 | 检查命名与优先级 |
+| 启动类错误 | 版本 JSON/驱动不匹配 | 对齐版本 |
+| mod 未加载 | 加载器不认目录 | 用 `--mod-dir` 或 sync |
+| 驱动隔离失败 | 父加载器暴露过多 | 检查驱动包 |
+| JavaFX 缺失 | 未准备 | 运行 javafx 子命令 |
+
+> 📷 配图建议：`mc mods sync` 前后 mods 目录与状态文件的对比截图。（待补图）
+
+> mclhr 不解析依赖、不 remap、不应用 Mixin；这些问题属于加载器。

@@ -1,0 +1,140 @@
+---
+title: mclhr Developer Documentation
+description: mclhr design, modules, ld-spi bus, Driver contract, Core API, Minecraft launch plans, mod scanning, Agent, and integrity checks.
+audience: developers
+package: mclhr
+version: 2.2.0
+toc: true
+---
+
+mclhr's core principle: **decide what the loader's inputs are and ensure they are complete, readable, and free of duplicates.** Class loading, dependency solving, remapping, Mixin application, and per-mod compatibility patches belong to the loader.
+
+> 📷 Suggested image: mclhr module diagram showing core, ld-spi, three drivers, CLI, and Agent. (image pending)
+
+## 1. Modules
+
+```text
+mclhr-ld-spi            driver contract + typed operation bus + DTOs + logging API
+mclhr                   core: bus, driver registration/isolation, integrity, ext.minecraft, agent, CLI
+mclhr-driver-fabric     Fabric: Knot / intermediary / fabric.addMods
+mclhr-driver-forge      Forge: libraryDirectory
+mclhr-driver-neoforge   NeoForge: libraryDirectory / fml.modFolders
+```
+
+The core jar embeds ld-spi and all three drivers; drivers are the default path, and `--no-drivers` is an escape hatch.
+
+## 2. ld-spi bus
+
+Two phases:
+
+- `ComposeLaunch`: launcher process; contributes main class, libraries, properties, arguments.
+- `ApplyJvm`: game JVM premain; contributes properties, opens, extra classpath.
+
+Drivers subscribe through `mount(MclhrBus bus)` and may only contribute data, not replace the flow.
+
+```java
+public final class MyDriver implements Driver {
+    @Override public DriverDescriptor descriptor() {
+        return DriverDescriptor.of("my-loader", "My Loader", "1.0.0", 100, "example");
+    }
+    @Override public void mount(MclhrBus bus) {
+        bus.subscribe(ComposeLaunch.class, 100, (context, draft) -> {
+            if (!context.input().mainClass().startsWith("com.example.loader")) return;
+            draft.mainClass("com.example.loader.ServerMain");
+            draft.property("my.loader.home", context.instanceRoot().toString());
+        });
+    }
+}
+```
+
+Registration: `META-INF/services/com.hibernet.mclhr.ld.Driver`.
+
+## 3. Driver isolation
+
+Each driver has its own child-first ClassLoader. The parent exposes only `com.hibernet.mclhr.ld.*` and the JDK. Drivers must not depend on core internals or leak business classes into the parent.
+
+## 4. Core API
+
+```java
+Mclhr mclhr = Mclhr.builder()
+    .store(Path.of("instance-libraries"))
+    .maven(Path.of("instance/libraries"))
+    .build();
+List<Path> jars = mclhr.resolveCoordinates(List.of("org.example:engine:1.0"));
+String classpath = mclhr.classpath(MclhrManifest.parse(json));
+```
+
+- `store`: flat store;
+- `maven`: Maven store;
+- `resolveCoordinates`: coordinates to files;
+- `classpath`: build a classpath.
+
+## 5. Minecraft launch plans
+
+`ext.minecraft` handles:
+
+- version JSON (rules/natives/inheritsFrom);
+- installer args;
+- four generations of launch contracts;
+- classpath/module path;
+- client/server differences.
+
+The plan is pure data: printable, checkable, testable. `mc plan` does not launch the game.
+
+## 6. Mod scanning
+
+Scans `fabric.mod.json`, `mods.toml`, JarJar/JiJ and emits a deduplicated mod set. The loader still decides what is finally loaded.
+
+## 7. Agent / premain
+
+`-javaagent:mclhr.jar=plan.json` applies at premain:
+
+- properties;
+- `--add-opens`;
+- extra classpath.
+
+The Agent does not replace the loader; it only fills in JVM-side inputs from the plan.
+
+## 8. Integrity
+
+- SHA-256 driver manifests;
+- missing/duplicate/corrupt checks;
+- `mc check --deep`;
+- `--write-hashes` / `--verify` for drivers.
+
+Integrity checks do not solve dependencies or guarantee version compatibility.
+
+## 9. CLI internals
+
+`MclhrCli` parses `resolve/classpath/javafx/mc/drivers` subcommands; exit codes are stable and output is scriptable.
+
+## 10. Testing
+
+- ld-spi bus unit tests;
+- driver isolation;
+- Minecraft plans;
+- mods sync;
+- multiple stores;
+- Chinese paths;
+- server side.
+
+## 11. Embedding and extension
+
+- embed as a library in a launcher;
+- attach as an Agent to a JVM;
+- write a custom Driver;
+- bridge logging to SLF4J or stderr;
+- do not modify core internals for one loader.
+
+## 12. Pitfalls
+
+- exposing too much through the parent loader;
+- leaking driver classes;
+- duplicate libraries;
+- Forge mod directory assumptions;
+- JavaFX platform mismatch;
+- putting dependency solving into mclhr.
+
+> 📷 Suggested image: class diagram of per-driver ClassLoader isolation and the parent exposure boundary. (image pending)
+
+> mclhr is an independent project; FLFHMCL is only a consumer.

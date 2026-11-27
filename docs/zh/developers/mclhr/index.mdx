@@ -1,0 +1,140 @@
+---
+title: mclhr 开发者文档
+description: mclhr 的设计、模块、ld-spi 总线、Driver 契约、Core API、Minecraft 启动计划、mod 扫描、Agent 与完整性检查。
+audience: developers
+package: mclhr
+version: 2.2.0
+toc: true
+---
+
+mclhr 的核心原则是：**只决定加载器的输入是什么，并保证输入完整、可读、不重复**。加载器内部的类加载、依赖求解、remap、Mixin 应用和单个 mod 兼容补丁不属于它。
+
+> 📷 配图建议：mclhr 模块图，core 与 ld-spi、三个驱动、CLI/Agent 的关系。（待补图）
+
+## 一、模块
+
+```text
+mclhr-ld-spi            驱动契约 + 类型化操作总线 + DTO + 日志 API
+mclhr                   core：总线实现、驱动注册/隔离、完整性、ext.minecraft、agent、CLI
+mclhr-driver-fabric     Fabric：Knot / intermediary / fabric.addMods
+mclhr-driver-forge      Forge：libraryDirectory
+mclhr-driver-neoforge   NeoForge：libraryDirectory / fml.modFolders
+```
+
+core jar 内嵌 ld-spi 与三个驱动；默认走驱动，`--no-drivers` 是逃生路径。
+
+## 二、ld-spi 总线
+
+两相：
+
+- `ComposeLaunch`：启动器进程，贡献主类、库、属性、参数；
+- `ApplyJvm`：游戏 JVM premain，贡献属性、opens、extra classpath。
+
+驱动通过 `mount(MclhrBus bus)` 订阅；只能贡献数据，不能替换流程。
+
+```java
+public final class MyDriver implements Driver {
+    @Override public DriverDescriptor descriptor() {
+        return DriverDescriptor.of("my-loader", "My Loader", "1.0.0", 100, "example");
+    }
+    @Override public void mount(MclhrBus bus) {
+        bus.subscribe(ComposeLaunch.class, 100, (context, draft) -> {
+            if (!context.input().mainClass().startsWith("com.example.loader")) return;
+            draft.mainClass("com.example.loader.ServerMain");
+            draft.property("my.loader.home", context.instanceRoot().toString());
+        });
+    }
+}
+```
+
+注册：`META-INF/services/com.hibernet.mclhr.ld.Driver`。
+
+## 三、Driver 隔离
+
+每个驱动独立 ClassLoader（child-first）。父加载器只暴露 `com.hibernet.mclhr.ld.*` 与 JDK。驱动不能依赖 core 内部类，也不能把业务类泄漏到父加载器。
+
+## 四、Core API
+
+```java
+Mclhr mclhr = Mclhr.builder()
+    .store(Path.of("instance-libraries"))
+    .maven(Path.of("instance/libraries"))
+    .build();
+List<Path> jars = mclhr.resolveCoordinates(List.of("org.example:engine:1.0"));
+String classpath = mclhr.classpath(MclhrManifest.parse(json));
+```
+
+- `store`：扁平仓；
+- `maven`：Maven 仓；
+- `resolveCoordinates`：坐标到文件；
+- `classpath`：生成 classpath。
+
+## 五、Minecraft 启动计划
+
+`ext.minecraft` 处理：
+
+- 版本 JSON（rules/natives/inheritsFrom）；
+- 安装器 args；
+- 四代启动契约；
+- classpath/module path；
+- 客户端/服务端差异。
+
+计划是纯数据，可打印、可检查、可测试；`mc plan` 不启动游戏。
+
+## 六、mod 扫描
+
+扫描 `fabric.mod.json`、`mods.toml`、JarJar/JiJ；输出去重后的模组集合。加载器仍决定最终加载哪些。
+
+## 七、Agent / premain
+
+`-javaagent:mclhr.jar=plan.json` 在 premain 应用：
+
+- 属性；
+- `--add-opens`；
+- extra classpath。
+
+Agent 不替代加载器，只把计划中的 JVM 侧输入补齐。
+
+## 八、完整性
+
+- SHA-256 驱动清单；
+- 缺失/重复/损坏检查；
+- `mc check --deep`；
+- 驱动 `--write-hashes` / `--verify`。
+
+完整性检查不解析依赖，不保证版本兼容。
+
+## 九、CLI 内部
+
+`MclhrCli` 解析 `resolve/classpath/javafx/mc/drivers` 子命令；退出码稳定；输出可脚本化。
+
+## 十、测试
+
+- ld-spi 总线单元测试；
+- 驱动隔离；
+- Minecraft plan；
+- mods sync；
+- 多 store；
+- 中文路径；
+- 服务端。
+
+## 十一、嵌入与扩展
+
+- 作为库嵌入启动器；
+- 作为 Agent 接入 JVM；
+- 自定义 Driver；
+- 日志桥接 SLF4J 或 stderr；
+- 不要修改 core 内部实现来适配单个加载器。
+
+## 十二、常见陷阱
+
+- 父加载器暴露过多；
+- 驱动类泄漏；
+- 库重复；
+- Forge mod 目录；
+- JavaFX 平台不匹配；
+- 把依赖求解塞进 mclhr。
+
+> 📷 配图建议：Driver 独立 ClassLoader 与父加载器暴露边界的类图。（待补图）
+
+> mclhr 是独立项目；FLFHMCL 只作为消费方。

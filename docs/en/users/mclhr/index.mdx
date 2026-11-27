@@ -1,0 +1,107 @@
+---
+title: mclhr User and Server Operator Guide
+description: Installing mclhr, using the CLI, resolving libraries and JavaFX, launching Minecraft, checking instances, drivers, and server deployment.
+audience: users
+package: mclhr
+version: 2.2.0
+toc: true
+---
+
+mclhr (multiver class loader handle runtime) is a general-purpose JVM library resolver, launch-plan assembler, and loader-driver runtime. It only decides what the loader's inputs are and ensures those inputs are complete, readable, and free of duplicates. It does not perform class loading, dependency solving, remapping, Mixin application, or per-mod compatibility patches.
+
+For users and server operators, mclhr is normally a CLI or Java Agent rather than a GUI.
+
+> 📷 Suggested image: mclhr CLI flow from resolve/plan/run to the loader. (image pending)
+
+## 1. Installation
+
+Requirements:
+
+- JDK 17+;
+- ability to run `java -jar mclhr.jar`;
+- a readable/writable instance directory.
+
+The single jar is both a CLI and a `-javaagent`. No third-party libraries are required.
+
+## 2. CLI quick start
+
+```bash
+java -jar mclhr.jar resolve   --library org.example:engine:1.0 --store ./libraries
+java -jar mclhr.jar classpath --manifest mclhr.json --store ./libraries
+java -jar mclhr.jar javafx    --store ./libraries --hmcl-home %APPDATA%\.hmcl
+```
+
+`resolve` turns coordinates into files; `classpath` builds a classpath; `javafx` prepares JavaFX on demand.
+
+## 3. Minecraft instances
+
+```bash
+java -jar mclhr.jar mc info   --instance <dir>
+java -jar mclhr.jar mc plan   --instance <dir> --side server --print desc
+java -jar mclhr.jar mc run    --instance <dir> --side server --extra-arg nogui
+```
+
+`info` shows instance data; `plan` generates a plan without launching; `run` launches from the plan. `--side` selects client/server differences.
+
+## 4. Checks and diagnostics
+
+```bash
+java -jar mclhr.jar mc check  --instance <dir> --side server --deep
+java -jar mclhr.jar mc doctor --instance <dir>
+java -jar mclhr.jar mc mods   --instance <dir>
+```
+
+`check` reports missing, duplicate, and corrupt artifacts only; it does not solve dependencies. `doctor` diagnoses the environment. `mods` lists scanned mods.
+
+> 📷 Suggested image: example `mc check` output with missing/duplicate/corrupt categories marked. (image pending)
+
+## 5. Drivers
+
+```bash
+java -jar mclhr.jar mc drivers --drivers <dir>
+java -jar mclhr.jar mc drivers --verify drivers.sha256
+```
+
+Drivers encode Fabric/Forge/NeoForge launch differences. In production, verify SHA-256 and never load drivers from untrusted sources.
+
+## 6. Server deployment
+
+1. Prepare the instance directory and libraries.
+2. Validate with `mc plan --side server`.
+3. Start with `mc run --side server`.
+4. Connect stdout/stderr to logging.
+5. Stop with a normal termination signal and wait for exit.
+6. Never ship client-only mods to the server.
+
+## 7. Logs and exit codes
+
+- `-Dmclhr.log.level=DEBUG` enables detail;
+- if SLF4J is on the classpath, logging bridges automatically; otherwise stderr is used;
+- non-zero CLI exit codes mean failure and must be checked by scripts;
+- keep complete logs before reporting.
+
+## 8. Security
+
+- obtain drivers only from trusted sources;
+- verify SHA-256;
+- never put tokens on command lines;
+- pre-provision libraries for offline environments;
+- never run unknown `-javaagent` jars.
+
+## 9. Troubleshooting
+
+| Symptom | Cause | Action |
+|---|---|---|
+| Library not found | Wrong coordinate/store | Check `--store` and file naming |
+| Driver verification fails | Modified file/version mismatch | Re-fetch and verify |
+| JavaFX missing | JavaFX not prepared | Run the `javafx` subcommand |
+| Server startup fails | Client mod/argument | Check `--side` and mods |
+| Empty plan | Missing instance JSON | Check the instance directory |
+
+## 10. FAQ
+
+- **Is mclhr a launcher?** No. It assembles launch plans and has no GUI.
+- **Does it replace Fabric/Forge?** No. The loaders and their drivers still own loading.
+- **Can it be used as a library?** Yes; see the developer documentation for the Java API.
+
+> mclhr is an independent project; this page does not cover FLFHMCL business components.

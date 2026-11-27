@@ -1,0 +1,107 @@
+---
+title: mclhr 用户与服务器管理员指南
+description: mclhr 的安装、CLI、库解析、JavaFX、Minecraft 启动、检查、驱动与服务器部署。
+audience: users
+package: mclhr
+version: 2.2.0
+toc: true
+---
+
+mclhr（multiver class loader handle runtime）是通用的 JVM 库解析、启动计划组装和加载器驱动运行时。它只决定加载器的输入是什么，并保证这些输入完整、可读、不重复；它不负责类加载、依赖求解、remap、Mixin 应用或单个 mod 的兼容补丁。
+
+对用户和服务器管理员来说，mclhr 通常以命令行工具或 Java Agent 的形式出现，而不是 GUI。
+
+> 📷 配图建议：mclhr CLI 从 resolve/plan/run 到加载器的流程图。（待补图）
+
+## 一、安装
+
+要求：
+
+- JDK 17+；
+- 可执行 `java -jar mclhr.jar`；
+- 实例目录可读写。
+
+单 jar 同时是 CLI 和 `-javaagent`。不需要安装第三方库。
+
+## 二、CLI 快速开始
+
+```bash
+java -jar mclhr.jar resolve   --library org.example:engine:1.0 --store ./libraries
+java -jar mclhr.jar classpath --manifest mclhr.json --store ./libraries
+java -jar mclhr.jar javafx    --store ./libraries --hmcl-home %APPDATA%\.hmcl
+```
+
+`resolve` 把坐标解析为文件；`classpath` 生成 classpath；`javafx` 按需准备 JavaFX。
+
+## 三、Minecraft 实例
+
+```bash
+java -jar mclhr.jar mc info   --instance <dir>
+java -jar mclhr.jar mc plan   --instance <dir> --side server --print desc
+java -jar mclhr.jar mc run    --instance <dir> --side server --extra-arg nogui
+```
+
+`info` 显示实例信息；`plan` 只生成计划不启动；`run` 按计划启动。`--side` 决定客户端/服务端差异。
+
+## 四、检查与诊断
+
+```bash
+java -jar mclhr.jar mc check  --instance <dir> --side server --deep
+java -jar mclhr.jar mc doctor --instance <dir>
+java -jar mclhr.jar mc mods   --instance <dir>
+```
+
+`check` 只报告缺失、重复、损坏，不解析依赖；`doctor` 给出环境诊断；`mods` 列出扫描到的模组。
+
+> 📷 配图建议：`mc check` 输出示例，标注缺失/重复/损坏三类结果。（待补图）
+
+## 五、驱动
+
+```bash
+java -jar mclhr.jar mc drivers --drivers <dir>
+java -jar mclhr.jar mc drivers --verify drivers.sha256
+```
+
+驱动决定 Fabric/Forge/NeoForge 的启动差异。生产环境应校验 SHA-256，不要加载来源不明的驱动。
+
+## 六、服务器部署
+
+1. 准备实例目录与库；
+2. 用 `mc plan --side server` 检查计划；
+3. 用 `mc run --side server` 启动；
+4. 将 stdout/stderr 接入日志；
+5. 停止时发送正常终止信号，等待进程退出；
+6. 不要把客户端专属 mod 放进服务端。
+
+## 七、日志与退出码
+
+- `-Dmclhr.log.level=DEBUG` 打开明细；
+- classpath 有 SLF4J 时自动桥接，否则退化为 stderr；
+- CLI 非零退出码表示失败，脚本应检查；
+- 保留完整日志再反馈。
+
+## 八、安全
+
+- 只从可信来源获取驱动；
+- 校验 SHA-256；
+- 不把令牌写入命令行；
+- 离线环境提前准备库；
+- 不运行未知的 `-javaagent`。
+
+## 九、故障排查
+
+| 现象 | 原因 | 处理 |
+|---|---|---|
+| 找不到库 | 坐标/store 不对 | 检查 `--store` 与文件命名 |
+| 驱动校验失败 | 文件被改/版本不符 | 重新获取并校验 |
+| JavaFX 缺失 | 未准备 JavaFX | 运行 `javafx` 子命令 |
+| 服务端启动失败 | 客户端 mod/参数 | 检查 `--side` 与 mod |
+| 计划为空 | 实例 JSON 缺失 | 检查实例目录 |
+
+## 十、FAQ
+
+- **mclhr 是启动器吗？** 不是，它组装启动计划，不提供 GUI。
+- **会替代 Fabric/Forge 吗？** 不会，加载器仍由各自驱动/加载器负责。
+- **能只当库用吗？** 可以，见开发者文档的 Java API。
+
+> mclhr 是独立项目；本文不涉及 FLFHMCL 业务组件。
