@@ -34,6 +34,52 @@ Maven 仓命名：
 group/path/artifact/version/artifact-version.jar
 ```
 
+### 完整目录树
+
+能被 mclhr 直接启动的实例长这样。mclhr 只读 `libraries/`、`versions/`、`mods/`、`natives/`、`assets/` 与 `.mclhr/`，其余目录归启动器或服务端所有：
+
+```text
+<instance>/
+├─ libraries/                        Maven 布局实例库（权威来源）
+│  ├─ net/minecraftforge/forge/1.20.1-47.4.29/
+│  │  ├─ forge-1.20.1-47.4.29-universal.jar
+│  │  └─ win_args.txt
+│  └─ net/neoforged/neoforge/26.3.0.103/unix_args.txt
+├─ shared-libraries/                 扁平布局共享库（跨实例复用）
+├─ versions/
+│  └─ <版本 id>/
+│     ├─ <版本 id>.json              版本 JSON（含 inheritsFrom）
+│     └─ <版本 id>.jar               客户端 jar（服务端不需要）
+├─ mods/                             加载器唯一扫描的模组目录
+│  └─ .connector/                    信雅互联运行期产物，不要清理
+├─ natives/<版本 id>/                客户端 native 解压目标
+├─ assets/                           资源索引与对象
+├─ .mclhr/
+│  ├─ drivers/                       可选：覆盖内嵌驱动的驱动 jar
+│  ├─ mods.json                      可选：物化来源配置
+│  └─ materialized.json              物化状态（由 mclhr 写入）
+├─ server.jar                        可选：服务端 jar 的快捷位置
+├─ mclhr.json                        可选：核心库清单（只给 resolve/classpath）
+└─ logs/                             日志（可选）
+```
+
+`mclhr.json` 只被 `resolve` / `classpath` 子命令消费，**不参与** `mc` 启动计划；`mc info/plan/run/check` 只认 `versions/<id>/<id>.json`。
+
+### 库命名对照
+
+同一个坐标在两种布局下的落盘位置：
+
+| 坐标 | 扁平文件名 | Maven 相对路径 |
+|---|---|---|
+| `org.example:engine:1.0` | `org_example_engine_1.0.jar` | `org/example/engine/1.0/engine-1.0.jar` |
+| `org.openjfx:javafx-base:17.0.13:win` | `org_openjfx_javafx-base_17.0.13-win.jar` | `org/openjfx/javafx-base/17.0.13/javafx-base-17.0.13-win.jar` |
+| `net.fabricmc:intermediary:26.3` | `net_fabricmc_intermediary_26.3.jar` | `net/fabricmc/intermediary/26.3/intermediary-26.3.jar` |
+| `net.minecraftforge:forge:1.20.1-47.4.29:universal` | `net_minecraftforge_forge_1.20.1-47.4.29-universal.jar` | `net/minecraftforge/forge/1.20.1-47.4.29/forge-1.20.1-47.4.29-universal.jar` |
+
+规则只有两条：扁平布局把 group 里的 `.` 换成 `_`、classifier 用 `-` 接在版本后；Maven 布局把 group 换成目录层级，文件名里不再出现 group。版本号本身可能带连字符（`1.20.1-47.4.29`），所以不要用「最后一个 `-`」去切版本和 classifier，交给 mclhr 的坐标解析。
+
+还有两个容易踩的点：Maven 布局优先使用版本 JSON 里的 `downloads.artifact.path`，因为少数库（例如 Forge 的 `server-<版本>-extra.jar`）路径无法由坐标推导；路径大小写在 Linux 上敏感，从 Windows 打包过去时要检查文件名大小写是否一致。
+
 ## 二、多 store
 
 ```java
@@ -45,6 +91,34 @@ Mclhr mclhr = Mclhr.builder()
 ```
 
 优先级按加入顺序；先找到的优先。共享库适合多个实例复用，实例库适合锁定版本。
+
+### 优先级规则
+
+- builder 的调用顺序就是查找顺序，第一个命中的 store 直接胜出；
+- 判定标准是「存在且是普通文件」，同一坐标在多个 store 都有时，不比较大小、不比较修改时间；
+- `LaunchPlanner` 内部固定只挂一个 `maven(<instance>/libraries)`，且缺失即失败；要复用共享库，得在启动器侧自己用 `Mclhr.builder()` 混排；
+- 重复解析同一坐标没有缓存，同一份坐标链会被重复查目录（后续版本会加 store 索引缓存）。
+
+### 解析算法
+
+1. 带相对路径的请求（版本 JSON 的 `downloads.artifact.path`，或驱动贡献的 `ArtifactRef.relativePath`）先按相对路径解析：按 store 顺序调用 `findPath`，命中后立刻做 SHA-1 校验；
+2. 没有任何 store 有这个相对路径，退回按坐标解析：`find(坐标)` 同样按 store 顺序；
+3. 全部未命中：`optional=true` 或 `allowMissing()` 时返回 `null`（调用方跳过并记 DEBUG），否则抛 `找不到库 <坐标>（文件名 <文件>，stores=[...]）`；
+4. SHA-1 不匹配立即抛 `SHA-1 不匹配: <文件>（期望 ...，实际 ...）`，**不会**继续尝试后面的 store。
+
+第 4 条是有意的：坏文件不能被后面 store 里的好文件悄悄掩盖，否则包在不同机器上表现不一致。
+
+> 📷 配图建议：坐标 → store 链 → 命中 → SHA-1 校验的判定流程图。（待补图）
+
+### 混排建议
+
+| store | 布局 | 适合放什么 |
+|---|---|---|
+| `flat(shared-libraries)` | 扁平 | 跨实例共享的 JavaFX、公共运行时 |
+| `maven(instance/libraries)` | Maven | 该实例锁定的加载器与游戏库 |
+| 自定义 `MclhrStore` | 任意 | 只读缓存、按版本隔离的仓 |
+
+自定义 store 的要求：无状态或线程安全、未命中返回 `null`、`describe()` 会出现在错误信息里，所以写清楚根目录。`findPath` 默认返回 `null`，扁平布局不需要实现它。
 
 ## 三、启动清单
 
@@ -60,6 +134,62 @@ Mclhr mclhr = Mclhr.builder()
 
 `inheritsFrom` 用于继承父版本；覆盖字段要明确，不要依赖隐式合并。
 
+### 两张清单的分工
+
+| 文件 | 消费者 | 作用 |
+|---|---|---|
+| `mclhr.json` | `resolve` / `classpath` / `MclhrManifest` | 核心库清单：坐标 → jar 路径 |
+| `versions/<id>/<id>.json` | `mc info/plan/run/check` | Minecraft 版本 JSON：库、参数、主类、inheritsFrom |
+
+别把两者混用：`mclhr.json` 写不出 `javaVersion`、`rules`、`natives` 这些 Minecraft 语义，`mc` 也不会去读它。
+
+### mclhr.json 字段
+
+| 字段 | 类型 | 必填 | 说明 |
+|---|---|---|---|
+| `modules[]` | 数组 | 与 `libraries` 二选一 | 模块列表，`resolve` 按模块展开 |
+| `modules[].id` | 字符串 | 是 | 模块名，`resolveModule` 用它取子集 |
+| `modules[].libraries[]` | 数组 | 是 | 库对象；缺失报 `module '<id>' 缺少 libraries 数组` |
+| `libraries[]`（顶层） | 数组 | 与 `modules` 二选一 | 兼容写法，视为 id 为 `default` 的单个模块 |
+| `group` / `artifact` / `version` | 字符串 | 是 | 坐标三段；缺失报 `library 缺少 group/artifact/version` |
+| `classifier` | 字符串 | 否 | 变体后缀，例如 `win`、`universal` |
+| `sha1` | 字符串 | 否 | 命中后立即校验，避免拿到坏文件 |
+| `optional` | 布尔 | 否 | 为 `true` 时缺失返回 `null` 而不是抛错 |
+
+命令行还支持紧凑写法 `group:artifact:version[:classifier][@sha1][?optional]`，`resolve --library` 就吃这个格式。
+
+### 版本 JSON 字段
+
+| 字段 | 解析到 | 说明 |
+|---|---|---|
+| `id` | 版本 id | 缺省取 JSON 文件名 |
+| `mainClass` | 客户端主类 | 服务端主类由驱动或安装器 args 文件决定 |
+| `inheritsFrom` | 父版本 id | 同时是 `gameVersion()`，服务端找 jar 用它 |
+| `libraries[].name` | 坐标 `group:artifact:version[:classifier][@ext]` | 缺 `name` 报 `library 缺少 name` |
+| `libraries[].downloads.artifact.path` | 权威相对路径 | 优先于坐标推导；`sha1` 参与校验 |
+| `libraries[].downloads.classifiers` | 平台分条下载项 | 按 classifier 取 native jar |
+| `libraries[].natives` | os → classifier 映射 | 老式写法，支持 `${arch}` 替换 |
+| `libraries[].rules` | 规则链 | 无 `rules` 允许；有则默认拒绝、最后匹配者胜 |
+| `libraries[].extract.exclude` | 解压排除列表 | native 解压时跳过这些前缀 |
+| `arguments.jvm` / `arguments.game` | 参数条目 | 字符串或 `{rules,value}` 形式 |
+| `minecraftArguments` | 旧版参数串 | 1.12 及更早使用 |
+| `javaVersion.majorVersion` | Java 要求 | `mc info` 显示成 `17+` 之类 |
+| `assetIndex.id` / `assets` | 资源索引名 | 缺省回退 `legacy` |
+| `type` | 版本类型 | 缺省回退 `release` |
+
+另外记住两条解析细节：`libraries[].name` 里的 `@ext` 会决定文件名扩展名（默认 `jar`）；`rules` 为空表示允许，一旦写了 `rules` 就默认拒绝，最后一条匹配的规则说了算。
+
+### inheritsFrom 合并规则
+
+1. 先解析父版本 `versions/<inheritsFrom>/<inheritsFrom>.json`；父版本缺失直接报 `找不到版本 JSON: ...`，不会静默降级成「只有子版本」。
+2. `libraries`：父版本先入表，子版本按 `组:名[:classifier]` 覆盖；键里不含版本，所以子版本可以整体换掉父条目的版本号。
+3. `arguments.jvm` / `arguments.game`：父在前、子在后**追加**，不覆盖；同名 `-D` 谁生效由 JVM 决定，别依赖顺序。
+4. `mainClass`、`type`、`assets`、`assetIndex`、`javaVersion`、`minecraftArguments`：子有值用子，否则用父。
+5. `id` 始终取子版本；`gameVersion()` 返回 `inheritsFrom`，服务端找 jar 就靠它。
+6. 父条目只能被子版本**替换**，不能被删除：想屏蔽某条父库，得在子版本写同坐标的另一条并配 `rules`。
+
+Fabric、Forge、NeoForge 的 profile 都是「`inheritsFrom` 原版 + 自己的主类/库/参数」，所以真正要校验的是合并后的结果，不是子版本 JSON 本身。
+
 ## 四、驱动
 
 - Fabric：Knot、intermediary、`fabric.addMods`；
@@ -67,6 +197,34 @@ Mclhr mclhr = Mclhr.builder()
 - NeoForge：`libraryDirectory` / `fml.modFolders`。
 
 驱动以 jar 形式提供，挂在类型化总线上。整合包应锁定驱动版本并校验 SHA-256。
+
+### 驱动矩阵
+
+| 加载器 | 匹配依据 | 规划相位（ComposeLaunch） | premain（ApplyJvm） | 额外 mod 目录 |
+|---|---|---|---|---|
+| Fabric / Quilt | 主类以 `net.fabricmc.loader` 开头 | 服务端换 `KnotServer`、写 `fabric.gameJarPath`、补 `net.fabricmc:intermediary:<gameVersion>`（optional） | 写 `fabric.addMods` | 目录（`fabric.addMods`） |
+| Forge 1.17–26.x | `cpw.mods.bootstraplauncher.BootstrapLauncher` 或 `net.minecraftforge.bootstrap` | `-DlibraryDirectory=<libraries>`，收到额外 mod 目录时明确告警 | 同左 | 无等价属性，只能物化到 `mods/` |
+| NeoForge 20.x–26.x | 主类 `net.neoforged.fml.startup*`，或库里有 `net.neoforged` | `-DlibraryDirectory` + `-Dfml.modFolders=<jar;jar>` | 同左 | 目录展开成 jar 列表 |
+
+驱动优先级：Fabric 100、Forge 90、NeoForge 90；总线按 `(priority, driverId)` 排序后依次派发。驱动只能「贡献数据或抛 `DriverException`」，不能否决、替换流程或跳过别的驱动。
+
+### 驱动来源与隔离
+
+- 来源顺序：`--drivers <dir>` → `<instance>/.mclhr/drivers` → core 内嵌的 `mclhr/drivers/*.jar`；只有 `--no-drivers` 才走 core 里的内置分支（逃生路径）；
+- agent 模式用 `-Dmclhr.drivers=<dir>` 与 `-Dmclhr.noDrivers=true` 把同样的选择传给游戏进程；
+- 每个驱动一个 child-first `URLClassLoader`，父加载器只放行 `com.hibernet.mclhr.ld.*` 与 JDK 包；驱动之间不共享静态状态；
+- `descriptor.apiVersion` 必须等于 core 的 `Ld.API_VERSION`（当前 1），否则报 `驱动 <id> 需要 API <n>，当前 core 是 1`；
+- 同一个驱动 id 出现两次直接报 `重复的驱动 id: <id>（<jar>）`。
+
+### 额外 mod 目录
+
+`--mod-dir` 只是**输入**，能不能被加载器看见由驱动决定：
+
+- Fabric / Quilt：直接得到目录列表（`File.pathSeparator` 连接），加载器自己扫；
+- NeoForge：`fml.modFolders` 接受的是 **jar 文件**（`InDevFolderLocator` 按文件处理），驱动把每个目录展开成排序后的 `*.jar`；目录里没有 jar 会告警 `NeoForge 额外 mod 目录里没有 jar: ...`；
+- Forge：1.20.1 与 26.3 的 fmlloader 都没有等价属性，驱动只告警 `Forge 不支持额外 mod 目录属性（fml.modFolders 仅 NeoForge）；请把 [...] 物化/链接到 mods/`，此时必须走 `mc mods sync`。
+
+> 📷 配图建议：两相总线（ComposeLaunch 规划相位 / ApplyJvm premain 相位）与额外 mod 目录的数据流。（待补图）
 
 ## 五、mod 目录
 
@@ -78,12 +236,84 @@ java -jar mclhr.jar mc mods sync --instance <dir> --mod-dir <dir> --mode link --
 
 模式：硬链接/复制/符号链接；`--prune` 清理不再存在的条目；使用状态文件避免重复。
 
+### 来源与优先级
+
+物化来源 = `<instance>/.mclhr/mods.json` + 命令行 `--mod-dir`（可重复，优先级 1000）。按 `priority` 降序、同优先级按路径字符串排序，先到先得；`mods.json` 里的相对路径以实例根为基准。
+
+```json
+{
+  "sources": [
+    { "path": "D:/shared-mods", "mode": "link", "priority": 100 },
+    { "path": "../mods-archive", "mode": "copy", "priority": 10 }
+  ]
+}
+```
+
+### 物化方式
+
+| 方式 | 行为 | 退路 |
+|---|---|---|
+| `link`（默认） | 硬链接 | 跨卷或文件系统不支持时退回复制，并在条目里注明 |
+| `copy` | 完整复制 | 无 |
+| `symlink` | 符号链接 | 无权限时退回复制（Windows 需要开发者模式或管理员） |
+
+只投影 `*.jar`，跳过 `*.disabled.jar`；永不修改源 jar，也不解包嵌套 jar。
+
+### 同步动作
+
+| 动作 | 含义 |
+|---|---|
+| `LINKED` / `COPIED` / `SYMLINKED` | 本次新建的投影 |
+| `EXISTING` | 目标哈希与源一致，幂等跳过、不重写 |
+| `REPLACED` | 目标由 mclhr 创建且内容变化，先删后建 |
+| `DUPLICATE_ID` | modId 重复，保留第一个并记录（不报错） |
+| `NAME_COLLISION` | 同名但目标不是 mclhr 创建的，跳过并计入失败 |
+| `STALE` | `--prune` 清理掉的过期条目 |
+| `SKIPPED` | 读元数据或投影失败，计入失败 |
+
+### 状态文件与 prune
+
+状态写在 `.mclhr/materialized.json`，形如 `{"entries":[{"name":"x.jar","source":"...","sha256":"...","mode":"link"}]}`。它只记录 mclhr 自己创建过的文件，所以：
+
+- 用户自己放进 `mods/` 的 jar 永远不会被删除；
+- `--prune` 只删「状态里有、本次没再投影、哈希未变」的条目；
+- 被用户改过内容（哈希变了）的条目保留，并告警 `过期条目已被用户修改，保留: ...`；
+- `--dry-run` 只打印计划，不落盘、不写状态。
+
+### 冲突与退出码
+
+同名冲突（目标已存在且不是 mclhr 创建的）会让报告失败：`mc mods sync` 退出码 1，`--materialize` 抛 `模组物化存在冲突，详见上方报告`。报告首行形如 `模组物化：12 个条目，清理 1 个过期条目`，逐条列出动作与来源。
+
 ## 六、客户端与服务端
 
 - `--side client` / `--side server` 生成不同计划；
 - 服务端不要包含客户端专属模组；
 - 检查 `rules` 中的 os/arch 条件；
 - 服务器启动参数用 `--extra-arg` 追加。
+
+### 计划差异
+
+| 项 | 客户端 | 服务端 |
+|---|---|---|
+| 版本来源 | `--version` 必需（否则报 `客户端启动需要 --version`） | 先找安装器 args 文件，没有再按版本 JSON 推导 |
+| 主类 | 版本 JSON 的 `mainClass`（Fabric 为 `KnotClient`） | 驱动换成 `KnotServer`；NeoForge 26 为 `net.neoforged.fml.startup.Server`；原版为 `net.minecraft.server.Main` |
+| native | 解压到 `natives/<版本 id>` 并加 `-Djava.library.path` | 不做 native 解压 |
+| 目标 jar | `versions/<id>/<id>.jar`，并加 `-Dminecraft.client.jar` | 依次尝试 `versions/<id>/<id>.jar`、`versions/<gameVersion>/<gameVersion>.jar`、`<instance>/server.jar` |
+| 程序参数 | 版本 JSON 的 game 参数 + 占位符展开 | args 文件里的程序参数 + `--extra-arg`（通常 `nogui`） |
+| 完整性预检 | 默认执行 | 默认执行 |
+
+`--side` 缺省是 client：只想看服务端计划就一定要显式带 `--side server`。
+
+### 安装器 args 文件
+
+- 位置：`libraries/net/minecraftforge/forge/<ver>/` 与 `libraries/net/neoforged/neoforge/<ver>/` 下的 `win_args.txt` 或 `unix_args.txt`；
+- 平台：`--platform linux` 或 `--platform osx` 取 `unix_args.txt`，其余取 `win_args.txt`；unix 文件用 `:` 作分隔符；
+- 选择：`--version` 与目录名（包含即可）匹配者优先，否则取排序后最后一个；
+- mclhr 会把 `-p`、`-cp`、`-DlegacyClassPath`、`-DlibraryDirectory`、`-Djava.library.path` 里的相对路径全部绝对化，因此工作目录不必等于安装根。
+
+### 服务端与 rules
+
+服务端不做 native 解压，但**仍然按 `rules` 过滤库**：os/arch/features 决定条目是否进 classpath，服务端计划里出现平台 native 条目就是配错了。客户端专属模组不会被 mclhr 剔除（完整性检查不判 side），要由包作者打包时自己排除。找不到服务端 jar 时错误是 `找不到服务端 jar（versions/<gv>/<gv>.jar 或 server.jar）`。
 
 ## 七、打包
 
@@ -93,6 +323,39 @@ java -jar mclhr.jar mc mods sync --instance <dir> --mod-dir <dir> --mode link --
 - 启动脚本使用相对路径；
 - 中文路径按 UTF-8 处理；
 - 记录 mclhr 版本。
+
+### 检查清单
+
+| 项 | 要求 | 自查方式 |
+|---|---|---|
+| mclhr 版本 | 写进包说明（当前 2.2.0） | `mc version` |
+| Java | 与版本 JSON 的 `javaVersion` 一致（1.20.1 → 17，26.3 → 25） | `mc info` 的 Java 要求 |
+| 库布局 | 实例用 Maven 布局，共享库用扁平布局 | `mc check` |
+| 库校验 | 版本 JSON 的 `sha1` 与文件一致 | `mc check --deep` |
+| 驱动 | 固定版本，放 `.mclhr/drivers/` 或随包分发 | `mc drivers --verify drivers.sha256` |
+| mod 目录 | Forge 走 sync 物化；Fabric/NeoForge 可直接 `--mod-dir` | `mc mods sync --dry-run` |
+| 嵌套 jar | 不解包、不摊平、不改名 | `mc mods` 的 jarjar/jij 行 |
+| 路径 | 启动脚本用相对路径，中文路径按 UTF-8 | 手工 |
+| 服务端 | 不带客户端专属 mod，程序参数带 `nogui` | `mc plan --side server --print desc` |
+| 日志 | 排障时开 `-Dmclhr.log.level=DEBUG` | 手工 |
+
+### 校验和
+
+- 库：SHA-1（版本 JSON 或清单里的 `sha1`），解析时即时校验；
+- 驱动：SHA-256，`mc drivers --write-hashes drivers.sha256` 生成，格式是 `sha256  文件名`（与 `sha256sum` 一致）；
+- 模组：SHA-256 记在 `.mclhr/materialized.json`，用于幂等判定与 prune。
+
+`--verify` 逐项输出 `OK` / `MISMATCH` / `MISSING` / `EXTRA`，有失败时退出码 1。
+
+### 打包步骤
+
+1. 冻结版本 JSON：`id`、`mainClass`、`inheritsFrom`、`javaVersion` 都写死；
+2. 收齐 `libraries/`：跑 `mc check --deep` 到 0 错误；
+3. 决定 mod 策略：Forge 物化进 `mods/`，Fabric/NeoForge 直接用 `--mod-dir`；
+4. 放驱动并生成哈希清单：`mc drivers --write-hashes drivers.sha256`；
+5. 记录 mclhr 版本与 Java 要求到包说明；
+6. 端到端自检：`mc check`、`mc plan --side server --print desc`、`mc run --stop-on "Done ("`；
+7. 交付时不要夹带 `.mclhr/materialized.json` 这类运行期状态。
 
 ## 八、测试矩阵
 
@@ -105,8 +368,15 @@ java -jar mclhr.jar mc mods sync --instance <dir> --mod-dir <dir> --mode link --
 | 多 store | 优先级符合预期 |
 | 中文路径 | 解析/启动正常 |
 | 服务端 | 无客户端 mod |
+| 外部 mod 目录（Fabric） | `fabric.addMods` 生效且外部模组被加载 |
+| 外部 mod 目录（NeoForge） | `fml.modFolders` 是 jar 列表，空目录有告警 |
+| Forge 物化 + prune | 首次投影落盘、二次运行全 `EXISTING`、过期条目被清理 |
+| 父版本缺失 | 报 `找不到版本 JSON`，而不是空 classpath 启动 |
+| 驱动 apiVersion 不符 | `mc drivers` 明确报「需要 API」，退出码 2 |
 
 ## 九、故障排查
+
+下表前五行是通用症状，后五行给出逐字错误信息；CLI 固定输出中文，按引号里的文本搜索日志即可。
 
 | 现象 | 原因 | 处理 |
 |---|---|---|
@@ -115,7 +385,54 @@ java -jar mclhr.jar mc mods sync --instance <dir> --mod-dir <dir> --mode link --
 | mod 未加载 | 加载器不认目录 | 用 `--mod-dir` 或 sync |
 | 驱动隔离失败 | 父加载器暴露过多 | 检查驱动包 |
 | JavaFX 缺失 | 未准备 | 运行 javafx 子命令 |
+| `mclhr mc: 找不到库 org.example:mylib:1.0（文件名 org_example_mylib_1.0.jar，stores=[maven(...)]）` | 坐标或 store 布局不匹配 | 核对扁平/Maven 命名，调整 `--store` 顺序 |
+| `mclhr mc: SHA-1 不匹配: <文件>（期望 ...，实际 ...）` | jar 被改过或下载不完整 | 重新获取该 jar，不要手工替换 |
+| `mclhr mc: 驱动加载失败: 驱动 forge 需要 API 2，当前 core 是 1` | 驱动与 core 版本不配套 | 换同版本驱动，或升级 core |
+| `[mclhr-agent] [warn] 找不到模块 java.base（略过 sun.security.util）` | opens/exports 的目标模块名写错 | 按安装器 args 原文的模块名改写 |
+| `mclhr mc: 模组物化存在冲突，详见上方报告` | `mods/` 里有非 mclhr 创建的同名文件 | `--dry-run` 看 `NAME_COLLISION`，手工移走后重跑 |
 
 > 📷 配图建议：`mc mods sync` 前后 mods 目录与状态文件的对比截图。（待补图）
+
+## 十、常见问题
+
+### mclhr 会下载或补全库吗
+
+不会。它只解析本地文件，`mc check` 只告诉你缺哪个、重复哪个、哪个读不出来，不负责下载。首次运行清单和下载器由启动器或包作者提供。
+
+### 为什么 `mods/*.jar` 不能塞进 classpath
+
+加载器自己扫 `mods/` 并构造隔离类加载器，启动器把模组放进 classpath 会破坏隔离，JarJar / JiJ 的版本选择也会被绕过。mclhr 只把模组当数据报告（`mc mods`、`mc doctor`），不当 classpath 输入。
+
+### Forge 必须走 `mc mods sync` 吗
+
+是的。Forge 没有 `fml.modFolders` 等价属性，只能把外部目录物化或链接进 `mods/`。Fabric 用 `fabric.addMods`、NeoForge 用 `fml.modFolders`，可以直接传 `--mod-dir`。
+
+### NeoForge 传目录为什么报 `is not a valid mod file`
+
+因为 `fml.modFolders` 接受的是 jar 文件列表，不是目录。驱动已经把目录展开成 `*.jar`，但如果你手工设了这条属性、又直接写目录，加载器就会报这个错。
+
+### 一个实例能同时放 Fabric 和 Forge 吗
+
+一个版本 id 只能对应一套加载器输入。多个加载器要拆成多个实例（或多个 `versions/<id>`），靠不同的 `--version` 选。
+
+### 驱动放 `--drivers` 还是 `.mclhr/drivers`
+
+都行，优先级是 `--drivers` 高于实例目录。分发整合包时放 `.mclhr/drivers/` 更省事；调试或对比版本时用 `--drivers` 临时覆盖。
+
+### 中文路径和空格路径能用吗
+
+能，但模板里少用。args 文件用空格分隔参数，路径带空格要靠双引号；mclhr 的解析器支持双引号，测试矩阵里也有中文路径一项。
+
+### mclhr 能替代启动器吗
+
+不能。它是库与启动计划层，没有账号、下载、界面和实例管理；这些仍然属于启动器。
+
+### 怎么看到 mclhr 到底做了什么
+
+加 `-Dmclhr.log.level=DEBUG`（或 CLI 的 `--verbose`），会逐项打印库解析、驱动挂载、完整性检查；`--print desc` 则直接给出计划摘要。
+
+### 1.12 和 Quilt 支持吗
+
+`LoaderKind` 能识别 Quilt（`org.quiltmc.loader`）与 1.12 的 LaunchWrapper，但这两条契约没有做过端到端实测，重要包请自行验证后再发布。
 
 > mclhr 不解析依赖、不 remap、不应用 Mixin；这些问题属于加载器。

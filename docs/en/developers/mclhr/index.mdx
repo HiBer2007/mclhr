@@ -137,4 +137,604 @@ Integrity checks do not solve dependencies or guarantee version compatibility.
 
 > 📷 Suggested image: class diagram of per-driver ClassLoader isolation and the parent exposure boundary. (image pending)
 
+## 13. Architecture overview and module responsibilities
+
+mclhr's layering compresses into one sentence: **contracts at the bottom, implementations above them, loader differences at the outermost edge**. `mclhr-ld-spi` is a zero-dependency API jar holding interfaces, records, and the logging facade. `mclhr-driver-*` depends only on ld-spi, one independent jar per loader family. The core depends on ld-spi and implements, inside its own class loader, the bus, driver registration and isolation, integrity checks, `ext.minecraft`, the agent, and the CLI. A driver never learns what the core's launch plan looks like; it sees read-only input and a writable draft.
+
+The diagram encodes dependency direction as arrows: no edge runs from ld-spi back to the core, and no edge runs from a driver to `ext.minecraft`. That constraint is the foundation of the design; break it and drivers break with every core refactor.
+
+```mermaid
+flowchart TB
+    Host["Host launcher / scripts"] --> CLI["MclhrCli / McCli"]
+    Host --> API["Mclhr facade: Builder + Resolver"]
+    CLI --> API
+    CLI --> Planner["ext.minecraft LaunchPlanner"]
+    Planner --> Stores["FlatStore / MavenStore"]
+    Stores --> Resolver["MclhrResolver"]
+    Resolver --> Planner
+    Planner --> Bus["DefaultMclhrBus"]
+    Registry["DriverRegistry"] --> Loaders["DriverClassLoader (one per driver)"]
+    Loaders --> Drivers["fabric / forge / neoforge drivers"]
+    Bus --> SPI["mclhr-ld-spi: Driver / MclhrBus / DTOs / MclhrLog"]
+    Drivers --> SPI
+    Planner --> Check["IntegrityChecker"]
+    Planner --> Plan["LaunchPlan (pure data)"]
+    Plan --> Agent["MclhrAgent (premain)"]
+    Agent --> Game["Game JVM"]
+    Plan --> Game
+```
+
+| Module or package | Artifact | Responsibility | Allowed dependencies | Explicitly out of scope |
+| --- | --- | --- | --- | --- |
+| `mclhr-ld-spi` | standalone jar | `Driver`, `DriverDescriptor`, `Ld`, `MclhrBus`, `Operation`, `ComposeLaunch`, `ApplyJvm`, DTOs, `MclhrLog` | JDK only | core-internal types, file IO |
+| `mclhr` (core) | `mclhr.jar` | `Mclhr` facade, `MclhrResolver`, `DefaultMclhrBus`, `DriverRegistry`, `DriverClassLoader`, `IntegrityChecker`, agent, CLI | ld-spi | loader-specific branches; the built-in branch is only a `--no-drivers` escape hatch |
+| `mclhr-driver-fabric` | standalone jar | `KnotServer`, `intermediary`, `fabric.gameJarPath`, `fabric.addMods` | ld-spi | resolving Fabric mod dependencies, remapping |
+| `mclhr-driver-forge` | standalone jar | `libraryDirectory`; explicit warning for extra mod directories | ld-spi | inventing `fml.modFolders` |
+| `mclhr-driver-neoforge` | standalone jar | `libraryDirectory`, `fml.modFolders` (directories expanded to jars) | ld-spi | guessing loader versions or building module paths for FML |
+| `ext.minecraft` | inside core | version JSON, `Rule`, natives, installer args, `LaunchPlan`, `ModScanner`, `ModCatalog`, `ConnectorSupport` | core | downloading, version range solving |
+| `ext.javafx` | inside core | JavaFX shared library resolution with legacy HMCL cache fallback | core | bytecode work |
+| `agent` | inside core, same jar | applying `AgentPlan` at premain | core | class transformation, replacing the loader |
+| `check` | inside core | artifact integrity: presence, readability, corruption, declared classes, duplicate classes | ld-spi | dependency solving, side filtering, capability gaps, modId deduplication |
+
+Making drivers standalone jars has three direct benefits: the core carries no loader knowledge; a driver can be released and rolled back on its own; and a failure can be attributed to one jar and one driver id. The price is one isolated class loader per driver; the rules are in section 16.
+
+> 📷 Suggested image: sequence diagram inside the launcher process showing discover driver, isolated load, mount, dispatch, and draft merge, with Registry, ClassLoader, Bus, and LaunchPlanner as participants. (image pending)
+
+## 14. The ld-spi bus: subscriptions, priority, and DTOs
+
+The bus is the only communication surface between the core and a driver. It has exactly two operation types: `ComposeLaunch` runs in the launcher process and produces the main class, libraries, properties, and arguments; `ApplyJvm` runs at premain inside the game JVM and produces properties, opens, exports, and extra classpath. Operation objects are singletons (`ComposeLaunch.INSTANCE`, `ApplyJvm.INSTANCE`), and `Operation.newResult()` creates that phase's draft or input carrier, so dispatching the same operation twice never mixes results.
+
+There is exactly one way to subscribe, and priority lives at the subscription site rather than in the descriptor:
+
+```java
+MclhrBus bus = registry.bus();
+
+// 90: properties the loader reads immediately
+bus.subscribe(ComposeLaunch.class, 90, (context, draft) -> {
+    LaunchInput in = context.input();
+    if (in == null) {
+        return;
+    }
+    draft.property("libraryDirectory", in.librariesDirectory().toString());
+});
+
+// 100: regular contributions such as main class, libraries, arguments
+bus.subscribe(ComposeLaunch.class, 100, (context, draft) -> {
+    if (context.input() == null) {
+        return;
+    }
+    draft.mainClass("com.example.loader.Main");
+    draft.artifact(ArtifactRef.optional("com.example", "runtime", "1.0"));
+    draft.jvmArg("-Dexample.home=" + context.instanceRoot());
+    draft.programArg("--nogui");
+    draft.note("example driver");
+});
+
+LaunchDraft draft = bus.dispatch(ComposeLaunch.INSTANCE,
+        new DriverContext(input, MclhrLog.get("example")));
+```
+
+`DefaultMclhrBus` fixes four dispatch rules: handlers run in ascending `priority`; equal priorities run in lexicographic driver-id order; every handler shares the same result object; the first handler to throw fails the dispatch. The exception is wrapped as `driver '<id>' failed in operation '<op>': ...`, so a log line identifies both the driver and the phase. Drivers have no veto power and no way to skip another driver; the only correct way to say "this loader does not apply" is to inspect the input at the top of the handler and return.
+
+`priority` means ordering, not importance. The working values are: 90 for properties the loader reads immediately (for example `libraryDirectory` or `fabric.gameJarPath`); 100 for regular contributions such as main class, libraries, and arguments; 110 reserved for observers and cleanup. Equal values are ordered by id, so when two drivers claim the same property the winner depends on id order rather than load order; that must be written down in the driver documentation.
+
+Both the read-only input and the writable draft are final ld-spi types (records or builder style). There is no Map passthrough and no reflection hook:
+
+| Type | Phase | Key members | Consumer |
+| --- | --- | --- | --- |
+| `LaunchInput` | `ComposeLaunch` | `instanceRoot`, `gameDir`, `librariesDirectory`, `versionsDirectory`, `versionId`, `gameVersion`, `mainClass`, `platform`, `side`, `javaMajor`, `artifacts`, `serverJar`, `modDirectories` | drivers, read-only |
+| `LaunchDraft` | `ComposeLaunch` | `mainClass`, `artifact`, `property`, `jvmArg`, `programArg`, `modDirectory`, `note` | core merge |
+| `JvmInput` | `ApplyJvm` | `classpath`, `properties`, `opens`, `exports`, `jvmArgs`, `modDirectories`, `side` | drivers, read-only |
+| `JvmDraft` | `ApplyJvm` | `property`, `extraClasspath`, `open`, `export`, `note` | agent merge |
+| `ArtifactRef` | both | `group`, `artifact`, `version`, `classifier`, `relativePath`, `optional`; factories `of(...)` and `optional(...)` | resolver |
+| `ModuleAccess` | `ApplyJvm` | `source`, `packageName`, `targets`; `of(source, package, targets...)` | `redefineModule` |
+| `DriverContext` | both | `input()`, `jvm()`, `logger()`, `side()`, `instanceRoot()`, `serverJar()` | handlers |
+
+The two accessors on `DriverContext` are mutually exclusive: in the planning phase `input()` is set and `jvm()` is `null`; in the agent phase it is the reverse. A handler must read the accessor that matches the phase it subscribed to. Mixing them yields a null pointer, and that mistake is easy to miss in unit tests because a `ComposeLaunch` test usually never builds a `JvmInput`.
+
+`handles(Class)` exists for the core: `LaunchPlanner.compose(...)` first asks whether any driver handles `ComposeLaunch`, and returns `null` to use the built-in branch when the answer is no. A driver that fails to mount is therefore a different state from a driver that does not exist: the first throws, the second falls back silently.
+
+## 15. The Driver contract and ServiceLoader registration
+
+`Driver` has two methods: `descriptor()` returns the self-description, and `mount(MclhrBus)` performs the subscriptions. In the descriptor, `apiVersion` must equal `Ld.API_VERSION` (currently `1`), `id` must be unique across the whole registry, and `priority` only orders handlers within one operation. `mount` may throw `DriverException` to mean the driver cannot work; the core wraps that as `driver <id> failed to mount` and aborts loading instead of starting with half a driver.
+
+```java
+package com.example.mclhr.driver;
+
+import com.hibernet.mclhr.ld.Driver;
+import com.hibernet.mclhr.ld.DriverDescriptor;
+import com.hibernet.mclhr.ld.DriverException;
+import com.hibernet.mclhr.ld.bus.ApplyJvm;
+import com.hibernet.mclhr.ld.bus.ComposeLaunch;
+import com.hibernet.mclhr.ld.bus.MclhrBus;
+import com.hibernet.mclhr.ld.data.ArtifactRef;
+import com.hibernet.mclhr.ld.data.JvmInput;
+import com.hibernet.mclhr.ld.data.LaunchInput;
+import com.hibernet.mclhr.ld.data.ModuleAccess;
+
+public final class ExampleDriver implements Driver {
+
+    @Override
+    public DriverDescriptor descriptor() {
+        return DriverDescriptor.of("example", "Example Loader", "1.0.0", 100,
+                "Example loader: main class, runtime library, opens");
+    }
+
+    @Override
+    public void mount(MclhrBus bus) throws DriverException {
+        bus.subscribe(ComposeLaunch.class, 100, (context, draft) -> {
+            LaunchInput in = context.input();
+            if (in == null || in.mainClass() == null
+                    || !in.mainClass().startsWith("com.example.loader")) {
+                return;
+            }
+            draft.mainClass("com.example.loader.ServerMain");
+            draft.artifact(ArtifactRef.optional("com.example", "loader-runtime", "1.0"));
+        });
+        bus.subscribe(ApplyJvm.class, 100, (context, draft) -> {
+            JvmInput in = context.jvm();
+            if (in == null || in.mainClass() == null
+                    || !in.mainClass().startsWith("com.example.loader")) {
+                return;
+            }
+            draft.open(ModuleAccess.of("java.base", "java.lang.invoke", "ALL-UNNAMED"));
+        });
+    }
+}
+```
+
+The ServiceLoader registration file is the only convention. Its path is fixed at `META-INF/services/com.hibernet.mclhr.ld.Driver`, and its content is one fully qualified implementation class per line; lines starting with `#` are comments:
+
+```text
+# src/main/resources/META-INF/services/com.hibernet.mclhr.ld.Driver
+com.example.mclhr.driver.ExampleDriver
+```
+
+Six hard rules surround this contract; breaking any one fails at load time or at run time:
+
+1. A driver jar must declare at least one implementation. The registry scans every `*.jar` in a directory, and a jar without the service file fails with "jar has no META-INF/services/..." instead of being skipped.
+2. `id` is globally unique. A duplicate id is rejected as a configuration error; the later driver never silently overrides the earlier one.
+3. `apiVersion` must match exactly. The core performs no compatibility downgrade, so a driver must be recompiled when ld-spi changes.
+4. `mount` may only call `subscribe`. It must not dispatch, touch system properties, start threads, or reach into the core's launch plan.
+5. A `DriverException` thrown by a handler means that driver failed, and the core fails fast by default. Do not use exceptions to mean "skip"; return instead.
+6. A driver jar declares ld-spi as `compileOnly` and never packages ld-spi classes, otherwise two copies of the contract classes exist and `ServiceLoader` breaks.
+
+Driver discovery has four fixed layers, shared by the CLI and the agent:
+
+| Source | Trigger | Order | Notes |
+| --- | --- | --- | --- |
+| Explicit directory | `--drivers <dir>`, repeatable | highest | every `*.jar` is loaded in filename order |
+| Instance directory | `<instance>/.mclhr/drivers` | next | used whenever the directory exists, no extra flag |
+| Bundled in core | default, no flag | next | `/mclhr/drivers/index.txt` lists jar names; extracted to a temp directory at runtime |
+| Built-in fallback | `--no-drivers` | last | escape hatch, only the core if/else branch |
+
+## 16. ClassLoader isolation and the parent exposure surface
+
+Each driver jar is loaded by its own `URLClassLoader` subclass named `DriverClassLoader`, using a child-first strategy. It looks in its own jar first and delegates to the parent only for specific prefixes. The parent-first allowlist is fixed: `com.hibernet.mclhr.ld.`, `java.`, `javax.`, `jdk.`, `sun.`, `com.sun.`, `org.w3c.`, `org.xml.`, `org.ietf.`.
+
+The goal is not a security sandbox but dependency hygiene: a driver may bundle ASM, Gson, or the Kotlin standard library without affecting other drivers, while `Driver`, the DTOs, and `MclhrLog` exist exactly once in the parent loader. Without that single copy, `ServiceLoader` reports that the implementation is not of type `Driver`.
+
+| Package prefix | Resolution order | Reason |
+| --- | --- | --- |
+| `com.hibernet.mclhr.ld.` | parent first | contracts and DTOs must match the core; same-named classes inside a driver jar are ignored |
+| `java.`, `javax.`, `jdk.`, `sun.`, `com.sun.` | parent first | JDK classes must not be shadowed by a driver copy |
+| `org.w3c.`, `org.xml.`, `org.ietf.` | parent first | XML and internationalization platform classes, also single-copy |
+| Driver-private packages such as `com.example.*` | child first, parent fallback | the driver owns its implementation and its dependencies |
+| Core-internal packages such as `com.hibernet.mclhr.bus` or `check` | parent fallback makes them loadable | visible, but outside the contract and subject to change; depending on them is forbidden |
+
+One point must be stated plainly: child-first does not mean the parent loader can never see core implementations. When a class is missing from the driver jar, `loadClass` still falls back to the parent, so something like `com.hibernet.mclhr.bus.DefaultMclhrBus` may occasionally load. That is an implementation detail, not an API: no ld-spi signature references a core class, and drivers must not reference one either. Treating this accident as a feature will break on the next refactor.
+
+Three practical rules follow: do not try to "register" your own classes into the parent loader; do not share static state between drivers, because all cross-driver communication happens through draft objects on the bus; and do not assume a driver and its host share one class loader, so keep every `instanceof` check within ld-spi types.
+
+> 📷 Suggested image: class diagram of DriverClassLoader with one parent loader and three child loaders, marking which packages resolve parent first and which resolve child first. (image pending)
+
+## 17. Core API: Builder, store, maven, resolve, classpath
+
+`Mclhr` is the facade and does exactly one thing: turn coordinates into file paths. It knows nothing about JavaFX, Minecraft, or loaders. The builder assembles an ordered lookup chain, and `MclhrResolver` walks it, verifies SHA-1, and applies the missing-library policy.
+
+```java
+Mclhr mclhr = Mclhr.builder()
+        .store(Path.of("shared-libraries"))                  // flat store, highest priority
+        .maven(Path.of("instance/libraries"))                // Maven layout store
+        .storesOf(List.of(MclhrStore.flat(Path.of("legacy"))))
+        .allowMissing()
+        .build();
+
+List<Path> jars = mclhr.resolveCoordinates(List.of(
+        "org.example:engine:1.0",
+        "org.openjfx:javafx-base:17.0.13:win"));
+String classpath = mclhr.classpath(MclhrManifest.parse(json));
+Path single = mclhr.resolveCoordinate("org.example:engine:1.0");
+```
+
+| Method | Purpose | Notes |
+| --- | --- | --- |
+| `store(Path)` | append a flat store | insertion order is priority; the first store is queried first |
+| `store(MclhrStore)` | append a store with any layout | see the custom store below |
+| `maven(Path)` | append a Maven layout store | equivalent to `store(MclhrStore.maven(root))` |
+| `stores(List<Path>)` | append several flat stores | list order is preserved |
+| `storesOf(List<MclhrStore>)` | append several arbitrary stores | use when layouts must be mixed |
+| `allowMissing()` | skip missing libraries instead of throwing | combined with each library's own `optional` flag |
+| `resolve(MclhrManifest)` | resolve every library in a manifest | returns jars in declaration order |
+| `resolveModule(manifest, id)` | resolve one module only | an unknown module yields an empty list |
+| `resolveLibraries(List<MclhrLibrary>)` | resolve already-built library objects | for launchers with a typed model |
+| `resolveCoordinates(List<String>)` | resolve from coordinate strings | accepts `group:artifact:version[:classifier][@sha1][?optional]` |
+| `classpath(manifest)` | join into a platform classpath | separator is `File.pathSeparator` |
+| `classpath(manifest, separator)` | choose the separator | for generating scripts for another platform |
+
+The two store layouts use different path rules, so mixed chains must be understood per library:
+
+| Store | Path rule | Example |
+| --- | --- | --- |
+| Flat `FlatStore` | `group_artifact_version[-classifier].jar`, dots in group become underscores | `org_openjfx_javafx-base_17.0.13-win.jar` |
+| Maven `MavenStore` | `group/path/artifact/version/artifact-version[-classifier].jar` | `net/minecraftforge/forge/1.20.1-47.4.29/forge-1.20.1-47.4.29-universal.jar` |
+
+`MavenStore` additionally implements `findPath(String relativePath)` for the version JSON's `downloads.artifact.path`. A few libraries (for example Forge's `server-<version>-extra.jar`) have an authoritative path that does not match coordinate derivation, so the resolver tries the relative path first and falls back to coordinates. A flat store has no such concept and returns `null` by default.
+
+A custom store implements three methods and must be stateless or thread-safe. Returning `null` means "not here"; never throw:
+
+```java
+public final class VersionedStore implements MclhrStore {
+    private final Path root;
+
+    public VersionedStore(Path root) {
+        this.root = root;
+    }
+
+    @Override
+    public Path find(MclhrLibrary library) {
+        Path candidate = root.resolve(library.version()).resolve(library.fileName());
+        return Files.isRegularFile(candidate) ? candidate : null;
+    }
+
+    @Override
+    public String describe() {
+        return "versioned(" + root + ")";
+    }
+}
+```
+
+Resolution failures carry actionable text: `MclhrResolver` includes the coordinate, the expected file name, and a description of the whole store chain, for example `library not found org.example:engine:1.0 (file org_example_engine_1.0.jar, stores=[flat(...), maven(...)])`. A launcher can forward that line to the user without rebuilding context. A library that declares `sha1` is verified immediately after the hit, and a mismatch throws instead of silently using the wrong file.
+
+A manifest supports two forms: the recommended `modules` array and a legacy top-level `libraries` array (treated as a module named `default`). Modules let a launcher resolve only the `game` module or only its own launcher module instead of everything at once.
+
+```json
+{
+  "modules": [
+    {
+      "id": "game",
+      "libraries": [
+        {"group": "org.example", "artifact": "engine", "version": "1.0"},
+        {"group": "org.example", "artifact": "native", "version": "1.0", "classifier": "natives-windows"}
+      ]
+    }
+  ]
+}
+```
+
+## 18. Minecraft launch plans: rules, natives, inheritsFrom, and installer args
+
+`ext.minecraft` turns one installation directory into one executable JVM command line. The entry point is `LaunchPlanner`: it reads `versions/<id>/<id>.json`, merges `inheritsFrom`, filters libraries through `rules`, resolves natives, and produces a `LaunchPlan`. `planDetailed` also returns `warnings` such as "client jar missing", "unresolved placeholders", or "loader=FORGE_MODERN, classpath=62 entries"; those belong in the UI, not only in a log file.
+
+```java
+LaunchRequest request = new LaunchRequest()
+        .versionId("fabric-loader-0.20.1-26.3")
+        .side(LaunchRequest.Side.SERVER)
+        .platform("windows")
+        .modDirectory(Path.of("shared-mods"))
+        .deepCheck(true);
+
+PlanResult result = new LaunchPlanner(instance).planDetailed(request);
+LaunchPlan plan = result.plan();
+for (String warning : result.warnings()) {
+    System.err.println("[warn] " + warning);
+}
+```
+
+The four launch contracts are not legacy baggage but four genuinely different input shapes, and a launcher must adapt per generation:
+
+| Contract generation | `LoaderKind` | Main class | Key input | Server source |
+| --- | --- | --- | --- | --- |
+| Vanilla | `VANILLA` | `mainClass` from the version JSON | version JSON, natives | `versions/<game>/<game>.jar` or `server.jar` |
+| Fabric / Quilt | `FABRIC`, `QUILT` | `net.fabricmc.loader.impl.launch.knot.KnotServer` | version JSON, `inheritsFrom`, `intermediary` | server jar plus `fabric.gameJarPath` |
+| Forge up to 1.16 | `FORGE_LEGACY` | `net.minecraft.launchwrapper.Launch` | legacy `minecraftArguments` | server jar in the same directory |
+| Forge 1.17 to 1.21 | `FORGE_MODERN` | `cpw.mods.bootstraplauncher.BootstrapLauncher` | `win_args.txt` / `unix_args.txt`, module path | installer args file |
+| Forge 26.x | `FORGE_SHIM` | `net.minecraftforge.bootstrap.*` | a single `-jar <shim>.jar` line | installer args file |
+| NeoForge 20.x | `NEOFORGE` | `BootstrapLauncher` | installer args file, `libraryDirectory` | installer args file |
+| NeoForge 26.x | `NEOFORGE` | `net.neoforged.fml.startup.Server` | plain `-classpath`, `startup` main class | installer args file |
+
+`rules` semantics copy the Mojang launcher exactly: no `rules` means allowed; with `rules` the default is disallowed, rules are applied in array order, and the last matching rule decides. "Allowed everywhere except macOS" therefore needs an initial `allow` followed by an OS-specific `disallow`, not a single `disallow`.
+
+```json
+{
+  "rules": [
+    {"action": "allow"},
+    {"action": "disallow", "os": {"name": "osx"}}
+  ]
+}
+```
+
+`natives` comes in two shapes, and mixing them is the usual reason Windows loads a Linux native library:
+
+| Shape | Era | Enters classpath | mclhr handling |
+| --- | --- | --- | --- |
+| Legacy `natives` mapping plus `classifiers` | 1.18 and earlier | main artifact yes, native jar no | `nativeClassifier(context)` picks the platform classifier; `extract.exclude` entries are skipped |
+| Modern `natives-windows` / `natives-linux` entries | 1.19 and later | the entry itself never does | `isNativeOnly()` true means extract only, never add to the classpath |
+
+`inheritsFrom` merges parent first and lets the child override: libraries are deduplicated by `group:artifact[:classifier]`, with a child entry replacing the parent entry of the same key; JVM args and program args are appended parent first, child after; `mainClass`, `assets`, `assetIndex`, `javaVersion`, and the legacy `minecraftArguments` prefer the child. `VersionMeta.gameVersion()` returns the `inheritsFrom` value, which is exactly what the Fabric driver uses when adding `intermediary`.
+
+Installer-generated args files are the installer's view of the contract, and every path inside them is relative to the installation root. `ArgsFile.read(...)` splits `-p`, `-cp`, and `-DlegacyClassPath` on the platform separator, then absolutizes each relative path against the instance root, so launching from any working directory stays correct:
+
+| Option | Meaning | mclhr handling |
+| --- | --- | --- |
+| `-p`, `--module-path` | module path | split on the platform separator, absolutize each entry, rejoin |
+| `-cp`, `-classpath`, `--class-path` | classpath | same as above |
+| `-DlegacyClassPath=` | FML's classpath property | split, absolutize, rejoin, and also populate `LaunchPlan.classpath()` |
+| `-DlibraryDirectory=` | FML runtime library directory | absolutize against the installation root |
+| `-Djava.library.path=` | natives directory | same as above |
+| `-jar` | shim mode | every following token becomes a program argument and `mainClass` becomes null |
+| `--add-opens`, `--add-exports` | module access | kept verbatim; in agent mode the premain applies them instead |
+
+The placeholder table is part of the plan as well. `${classpath}` must be replaced with the real value rather than appended as a second `-cp`; `${library_directory}`, `${natives_directory}`, `${version_name}`, `${game_directory}`, `${assets_root}`, and `${primary_jar}` all have standard values. Unresolved placeholders stay verbatim, are recorded in `Placeholders.unresolved()`, and become warnings instead of silently turning into empty strings.
+
+`LaunchPlan` is pure data: `jvmArgs`, `mainClass`, `programArgs`, `workingDirectory`, `classpath`, `modulePath`, `natives`. It can be printed as a command line, written as an argfile, exported as JSON, or asserted on. `mc plan` generates but never launches, which is exactly why it belongs in CI.
+
+## 19. Mod scanning: fabric.mod.json, mods.toml, JarJar, and JiJ
+
+`ModScanner.scan(Path modsDir)` reads metadata only: it loads no classes, modifies no jar, and extracts nothing. It reads the well-known files inside each jar in a fixed order and collapses them into `ModInfo`: `kind`, `id`, `version`, `name`, `loaderVersion`, `provides`, `nestedJars`, `jarJar`, `entrypoints`, plus recognition flags for Connector, FFAPI, and Fabric API.
+
+| File | Owner | Fields read | Output |
+| --- | --- | --- | --- |
+| `fabric.mod.json` | Fabric / Quilt | `id`, `version`, `name`, `provides`, `entrypoints`, `jars` | `Kind.FABRIC`, with `jars` added to `nestedJars` |
+| `META-INF/mods.toml` | Forge | `mods#0` fields `modId`, `version`, `displayName`, `provides`, `loaderVersion` | `Kind.FORGE` |
+| `META-INF/neoforge.mods.toml` | NeoForge | same as above | `Kind.NEOFORGE`, taking precedence over `mods.toml` |
+| `META-INF/jarjar/metadata.json` | JarJar | `identifier.group/artifact`, `version.range`, `version.artifactVersion`, `path`, `isObfuscated` | the `jarJar()` list |
+| `META-INF/MANIFEST.MF` | all | `Implementation-Version`, `Fabric-Loader-Version`, `Automatic-Module-Name`, `Specification-Title/Vendor` | version fallback and Connector detection |
+
+```java
+for (ModInfo mod : ModScanner.scan(instance.resolve("mods"))) {
+    System.out.printf("%-9s %-24s %-14s %s%n",
+            mod.kind(), mod.id(), mod.version(), mod.fileName());
+    for (JarJarDependency dep : mod.jarJar()) {
+        System.out.println("  jarjar " + dep.group() + ":" + dep.artifact()
+                + " " + dep.versionRange() + " -> " + dep.path());
+    }
+}
+```
+
+Forge's `version` frequently contains the `${file.jarVersion}` placeholder, and the scanner replaces it from the manifest's `Implementation-Version`; if both are missing, the manifest version is used as a fallback. This only affects display and diagnostics, never a loader decision.
+
+JarJar and Fabric JiJ are two different nesting mechanisms with one shared rule: **a launcher must never flatten them.**
+
+- JarJar (Forge / NeoForge): FML scans `META-INF/jarjar/metadata.json` in every mod jar, selects nested jars by `version.range` (highest version wins among providers), mounts them as NIO filesystems through `JarJarFileSystems`, and adds them only to that mod's own class path. If a launcher extracts nested jars into `libraries/` or puts them on `-cp`, version selection is bypassed, a class can appear twice, and in the Bootstraplauncher era the extra jar crashes the launch outright.
+- Fabric JiJ: the `jars` array in `fabric.mod.json` is handled by Fabric Loader. Nested mods have their own mod id and version and participate in dependency resolution; in production they are extracted and remapped into `.fabric/processedMods/`. The launcher's job is to leave the mod jar untouched.
+
+`ModCatalog` solves the opposite problem: loaders only see `mods/`, while users want mods in arbitrary directories. It projects those directories into `<instance>/mods/`, highest priority first and first come first served, using hard links by default (falling back to copy) and optionally copy or symlink. State lives in `.mclhr/materialized.json`, and `--prune` deletes only entries it created whose hash is unchanged; a name collision with different content produces a warning and never overwrites a user file.
+
+```json
+{
+  "sources": [
+    { "path": "D:/shared-mods", "mode": "link", "priority": 100 },
+    { "path": "../mods-archive", "mode": "copy", "priority": 10 }
+  ]
+}
+```
+
+The scan result has one more use: `ConnectorSupport.analyze(mods)` detects combinations such as "Connector installed without FFAPI" or "Fabric mods installed without Connector", and `mc doctor` turns that into a scriptable exit code 1 diagnostic. It is a static check and modifies nothing.
+
+## 20. Agent and premain integration
+
+The same `mclhr.jar` is both the CLI and the agent: its manifest carries `Main-Class` and `Premain-Class`, and sets `Can-Redefine-Modules` to `true`. `-javaagent:mclhr.jar=plan.json` lets the JVM apply the classpath, system properties, and `--add-opens` during `premain`, so a launcher no longer has to emit hundreds of arguments on the command line.
+
+```bash
+java -javaagent:mclhr.jar=plan.json \
+     -Dmclhr.drivers=<instance>/.mclhr/drivers \
+     -p <module-path> --add-modules ALL-MODULE-PATH \
+     cpw.mods.bootstraplauncher.BootstrapLauncher --launchTarget forgeserver nogui
+```
+
+The premain sequence is fixed, and every step can be verified on its own:
+
+1. Read the plan: prefer the `=path` argument of `-javaagent`, then `-Dmclhr.agent.plan`. With neither present, print "agent idle" and return without failing.
+2. Driver phase: unless `-Dmclhr.noDrivers=true` is set, load a registry from `-Dmclhr.drivers` or from the drivers bundled in the core; if `bus.handles(ApplyJvm.class)` is true, dispatch `ApplyJvm` and merge the draft's properties, extra classpath, opens, and exports into the plan. A driver failure only warns and the original plan continues, so the game still starts.
+3. System properties: `System.setProperty` per entry, early enough that the loader has not read its configuration yet.
+4. Classpath: `appendToSystemClassLoaderSearch` adds every existing jar, skipping missing ones and ones already listed in `java.class.path`, then the merged list is written back to `java.class.path`.
+5. Module access: `Instrumentation.redefineModule(source, extraReads, extraExports, extraOpens, extraUses, extraProvides)` applies opens and exports. The argument order is easy to invert, so `verbose` mode self-checks with `module.isOpen(pkg, target)` and `isExported(pkg, target)` and logs the effective true or false value.
+
+```json
+{
+  "classpath": ["C:/instances/demo/libraries/example/runtime/1.0/runtime-1.0.jar"],
+  "properties": {"libraryDirectory": "C:/instances/demo/libraries"},
+  "opens": [{"source": "java.base", "package": "java.lang.invoke",
+             "targets": ["ALL-UNNAMED"]}],
+  "exports": [],
+  "verbose": false
+}
+```
+
+The agent and the CLI share one resolution result, which is the whole point of "atomic application": `-cp`, `-DlegacyClassPath`, and `--add-opens` all come from the same generated plan, so hand-assembled drift cannot happen. `McCli run --agent` also picks out the arguments that must stay on the JVM command line (`-p`, `--module-path`, `--add-modules`, `--enable-native-access`) and moves everything else into the agent.
+
+The agent performs no bytecode transformation. If the host already runs a `-javaagent`, order mclhr first: apply the plan, then do bytecode interception.
+
+> 📷 Suggested image: premain sequence diagram showing plan read, ApplyJvm dispatch, classpath append, redefineModule, and the failure fallback branch. (image pending)
+
+## 21. Integrity checks and SHA-256 driver manifests
+
+`IntegrityChecker` answers exactly three questions: is the input complete, is it corrupt, and is it duplicated. It does not solve dependencies, filter by side, judge capabilities, or deduplicate modIds; those belong to the loader. `mc check`, `plan`, and `run` all run it by default (`--no-check` disables it), and `--deep` reads every zip entry instead of trusting the central directory.
+
+| Check | Severity | Scope | Notes |
+| --- | --- | --- | --- |
+| Entry exists | ERROR | classpath, module path, natives | must be a regular file |
+| Readable | ERROR | same | must open with `ZipFile` |
+| Corrupt | ERROR | same | central directory or entry read failure; `--deep` reads everything |
+| Missing main class | ERROR | union of classpath and module path | the declared class must exist |
+| Missing declared class | ERROR | same | extra classes supplied by the caller |
+| Missing service implementation | WARN | `META-INF/services/*` | loaders often ship CLI-only providers in dependencies that are not installed |
+| Duplicate class | ERROR | classpath only | platform-specific jars, `META-INF/versions/**`, `module-info.class`, and module path are excluded |
+
+"Only compare what the same system class loader can see" is the central trade-off: same-named classes on the module path belong to different module layers and are not duplicates; platform entries such as `-linux-*`, `-windows-*`, or `-aarch_64` are mutually exclusive by construction; and natives get presence and readability checks only. Every issue in the report carries a `kind`, a severity, and the relevant paths, and `describe()` output can be pasted into an issue directly.
+
+Driver manifests follow a separate path. `DriverRegistry` records `id`, `name`, `version`, `jar` file name, `priority`, `size`, and `sha256` for every jar it loads, and `mc drivers` prints them as a table. `--write-hashes` writes two columns, `sha256  jar name`, matching `sha256sum`; `--verify` compares entry by entry:
+
+```bash
+java -jar mclhr.jar mc drivers --drivers drivers/ --write-hashes drivers.sha256
+java -jar mclhr.jar mc drivers --drivers drivers/ --verify drivers.sha256
+```
+
+```text
+3f1c8a5e0b7d4c2a9e6f1b8d3a5c7e9f0b2d4a6c8e1f3a5b7d9c0e2f4a6b8c1d  mclhr-driver-fabric-2.2.0.jar
+9ab07c3d5e1f2a4b6c8d0e2f4a6b8c1d3e5f7a9b0c2d4e6f8a1b3c5d7e9f0a2b4  mclhr-driver-forge-2.2.0.jar
+```
+
+The four verification states mean different things: `OK` means the hash matches; `MISMATCH` counts as a failure and prints the expected and actual values; `MISSING` means the manifest lists a jar that was not loaded, also a failure; `EXTRA` means a loaded jar is absent from the manifest and is only reported, not counted as a failure. The exit code is 1 when any failure exists.
+
+Be explicit about what this is: **an integrity check, not a signature check**. It defends against transfer corruption, accidental replacement, and stray jars in a directory; it cannot stop a malicious actor who replaces both the jar and the manifest. Real signatures are still on the roadmap, and integrators must not treat a SHA-256 manifest as a trust root.
+
+## 22. CLI internals and exit codes
+
+`MclhrCli` is the only entry point and parses arguments by hand without any CLI framework. The first layer recognizes `version`, `resolve`, `classpath`, `javafx`, and `mc`, which forwards all remaining arguments; the options `--store`, `--manifest`, `--library`, `--hmcl-home`, and `--allow-missing` apply to the first-layer commands. The second layer after `mc` is handled by `McCli`, where `mods sync` is folded into the `sync` subcommand and dispatched by the same switch.
+
+The output contract is equally stable: `resolve` prints one absolute path per line; `classpath` prints exactly one line joined by `File.pathSeparator`; `mc drivers` prints a fixed-width table; `mc plan --print json` prints one line of JSON; every warning and progress message goes to stderr while results go to stdout. That makes "put mclhr in a script" work without any regex cleanup.
+
+| Exit code | Meaning | Typical source |
+| --- | --- | --- |
+| 0 | success | normal completion; `mc run` matched a `--stop-on` marker; `mc drivers --write-hashes` |
+| 1 | usage or check failure | no arguments, integrity check with errors, driver verification failure, unhealthy `mc doctor`, `mods sync` conflict |
+| 2 | bad argument or resource | unknown command or option, missing option value, missing manifest, driver load failure, `MclhrException` |
+| 130 | interrupted | thread interrupted while waiting for the child process, after `destroyForcibly` |
+| child process code | passed through | `mc run` when no marker matched |
+
+`mc run` is a headless verifier rather than a thin `ProcessBuilder` wrapper: it forwards child output verbatim; when a `--stop-on` marker (default `Done (`) matches, it writes `stop` to stdin repeatedly, every 2 to 3 seconds up to 10 times, because the server console handler does not consume stdin before initialization and a single write is ignored; `--timeout` defaults to 180 seconds and calls `destroyForcibly` on expiry; `--no-stop` observes without sending. After a marker match it returns 0 even if the child exited non-zero, because "it once started successfully" is the verification goal.
+
+`--verbose` on an `mc` subcommand raises the log level to DEBUG, equivalent to `-Dmclhr.log.level=DEBUG`. The `mc drivers`, `mc mods`, and `mc check` paths log item by item at DEBUG and only summaries at INFO, and no path is allowed to be both silent and error-free.
+
+## 23. Complete custom driver example
+
+Suppose a fictional `example` loader requires the server main class to become `ServerMain`, needs `com.example:loader-runtime:1.0` at runtime, and needs `java.base/java.lang.invoke` opened. The whole driver is one class, one service file, and one build script.
+
+```java
+package com.example.mclhr.driver;
+
+import com.hibernet.mclhr.ld.Driver;
+import com.hibernet.mclhr.ld.DriverDescriptor;
+import com.hibernet.mclhr.ld.DriverException;
+import com.hibernet.mclhr.ld.bus.ApplyJvm;
+import com.hibernet.mclhr.ld.bus.ComposeLaunch;
+import com.hibernet.mclhr.ld.bus.MclhrBus;
+import com.hibernet.mclhr.ld.data.ArtifactRef;
+import com.hibernet.mclhr.ld.data.JvmInput;
+import com.hibernet.mclhr.ld.data.LaunchInput;
+import com.hibernet.mclhr.ld.data.ModuleAccess;
+
+public final class ExampleDriver implements Driver {
+
+    @Override
+    public DriverDescriptor descriptor() {
+        return DriverDescriptor.of("example", "Example Loader", "1.0.0", 100,
+                "Example loader: server main class, runtime library, opens");
+    }
+
+    @Override
+    public void mount(MclhrBus bus) throws DriverException {
+        bus.subscribe(ComposeLaunch.class, 100, (context, draft) -> {
+            LaunchInput in = context.input();
+            if (in == null || in.mainClass() == null
+                    || !in.mainClass().startsWith("com.example.loader")) {
+                return;
+            }
+            if (in.side() == com.hibernet.mclhr.ld.data.Side.SERVER) {
+                draft.mainClass("com.example.loader.ServerMain");
+            }
+            draft.artifact(ArtifactRef.optional("com.example", "loader-runtime", "1.0"));
+            draft.note("example driver: compose");
+        });
+        bus.subscribe(ApplyJvm.class, 100, (context, draft) -> {
+            JvmInput in = context.jvm();
+            if (in == null || in.mainClass() == null
+                    || !in.mainClass().startsWith("com.example.loader")) {
+                return;
+            }
+            draft.open(ModuleAccess.of("java.base", "java.lang.invoke", "ALL-UNNAMED"));
+            draft.note("example driver: apply-jvm");
+        });
+    }
+}
+```
+
+The build script depends only on ld-spi, and it must be `compileOnly` so no ld-spi classes end up in the artifact:
+
+```kotlin
+plugins { `java-library` }
+
+dependencies {
+    compileOnly(files("libs/mclhr-ld-spi-2.2.0.jar"))
+}
+
+tasks.jar {
+    manifest {
+        attributes(
+            "Implementation-Title" to "example-mclhr-driver",
+            "Implementation-Version" to "1.0.0"
+        )
+    }
+}
+```
+
+Verification has four steps, and each one can fail independently with a specific reason:
+
+```bash
+# 1) build the driver jar
+./gradlew jar
+
+# 2) list drivers and handler count
+java -jar mclhr.jar mc drivers --drivers build/libs
+
+# 3) generate a plan with the driver and inspect it without launching
+java -jar mclhr.jar mc plan --instance <instance> --side server \
+     --drivers build/libs --print desc
+
+# 4) check integrity and then run headless
+java -jar mclhr.jar mc check --instance <instance> --side server --deep
+```
+
+If step 2 says "jar has no META-INF/services/...", the service file did not make it into the jar. If it reports a duplicate driver id, two jars claim the same driver. If `mc plan` never shows the `example driver: compose` note, the match condition did not fire; run with `--verbose` and look at the driver log lines.
+
+## 24. Test matrix (12 rows)
+
+Self-tests run on two levels: `build.ps1 -RunTests` runs in-process self-tests (bus, drivers, integrity, Minecraft plans, catalog), and `scripts/verify-minecraft.ps1` runs the real headless server matrix. The table below selects the 12 most representative scenarios across unit and end-to-end coverage.
+
+| # | Scenario | Coverage | Expectation | Entry point |
+| --- | --- | --- | --- | --- |
+| 1 | Bus priority and fail-fast | subscription order, shared draft, exception carrying `driverId` and `operationId` | handlers run 90 then 100; exception includes the operation id | `BusSelfTest.testBus` |
+| 2 | Three drivers registered | ServiceLoader, unique ids, Fabric/Forge/NeoForge properties | driver set has three entries; `KnotServer`, `libraryDirectory`, `fml.modFolders` are correct | `BusSelfTest.testRegistryAndDrivers` |
+| 3 | `ApplyJvm` phase | agent draft, `fabric.addMods`, expanded `fml.modFolders` jars | directories expand into correct property values | `BusSelfTest.testApplyJvm` |
+| 4 | Integrity: duplicates, corruption, main class | `duplicate-class`, `corrupt-jar`, `main-class` | all three error kinds detected | `BusSelfTest.testIntegrity` |
+| 5 | Platform jars are not duplicates | platform variant and module path exclusions | a report with no errors | `BusSelfTest.testIntegrity` (isolation case) |
+| 6 | Version JSON: rules and natives | macOS rules, native selection, classpath composition | no Windows natives; rules applied | `McSelfTest` |
+| 7 | Installer args file | `-p`, `-DlegacyClassPath`, relative path absolutization, `-jar` mode | all paths absolute; main class and program args correct | `McSelfTest` (Forge args) |
+| 8 | Mod scanning and Connector diagnostics | `fabric.mod.json`, `mods.toml`, JarJar, missing FFAPI | warns when FFAPI is missing | `McSelfTest` (mods section) |
+| 9 | Materialized view | link and copy, dedupe, state, prune | idempotent; only deletes files it created | `CatalogSelfTest` |
+| 10 | Forge 1.20.1 with JarJar | args file, module path, nested library mounting | log contains `jarjar-nested ok` | `verify-minecraft.ps1` |
+| 11 | Fabric 26.3, agent-only | no `-cp` on the command line, premain adds 62 entries | log contains `jij-nested ok` | `verify-minecraft.ps1` |
+| 12 | NeoForge 26.3 external mod directory | `fml.modFolders` jar expansion | log contains the external-directory mod marker | `verify-minecraft.ps1` |
+
+Two notes on reading the table: the unit self-tests are plain JDK programs with no JUnit dependency, and they fail by throwing and exiting non-zero; the end-to-end matrix needs locally installed server directories, takes 10 to 28 seconds per scenario, and writes logs under `<Root>/logs/<scenario>.log`, so check the log before the exit code.
+
+## 25. Pitfalls: 12 real failure modes
+
+1. **Over-exposing the parent loader.** Whitelisting core-internal packages looks convenient but couples drivers to core internals. Drivers must depend only on ld-spi and express needs through bus DTOs.
+2. **Leaking driver classes.** Shipping driver implementations inside the core, or sharing static state between drivers, means hot-swapping a driver never works and two drivers contaminate each other's configuration.
+3. **Repackaging ld-spi inside a driver jar.** Parent-first ignores that copy, but as soon as the allowlist changes there are two `Driver` types and `ServiceLoader` fails with a type mismatch. Use `compileOnly`.
+4. **Duplicate driver ids.** Two loader families sharing one id make the registry refuse to load instead of letting the later one win. Distinguish releases with `id` plus `version`; a single vague id also kills rollback.
+5. **Pushing dependency solving into mclhr.** mclhr parses no POM, resolves no transitive dependencies, and solves no version ranges. "Download whatever is missing" inside a driver makes plans irreproducible.
+6. **Adding `mods/*.jar` to the classpath.** Fabric's `KnotClassLoader` and FML's module layer both scan `mods/` themselves; adding them again breaks isolation and crashes the Bootstraplauncher era outright.
+7. **Flattening nested jars.** Extracting `META-INF/jarjar/*` or `META-INF/jars/*` into `libraries/` bypasses FML's version range selection and Fabric's JiJ resolution, and the same class ends up on the classpath twice.
+8. **A literal `${classpath}`.** Appending your own `-cp` without replacing the `-cp ${classpath}` that the version JSON already contains leaves the JVM with a literal path. Replace the option's value.
+9. **Inverting the `rules` default.** With `rules` present the default is disallowed. A single `disallow` for macOS means "nothing is allowed"; the correct form is `allow` first, then `disallow`.
+10. **Mixing the two natives shapes.** Putting a `natives-windows` entry on the classpath can still load a Linux native library on Windows; entries where `isNativeOnly()` is true may only be extracted.
+11. **Using an args file verbatim.** `win_args.txt` uses `;`, `unix_args.txt` uses `:`, and both are relative to the installation root; running `@args.txt` requires the working directory to be that root and breaks anywhere else. Absolutize the paths.
+12. **Passing a directory to `fml.modFolders`.** That property takes **jar file paths**, and `InDevFolderLocator` treats each entry as a file, so a directory yields "is not a valid mod file". The driver must expand directories into a jar list.
+
+All twelve correspond to concrete branches in the source or to failure logs already observed, not to stylistic preferences. Run through this list before changing mclhr itself or writing a new driver.
+
 > mclhr is an independent project; FLFHMCL is only a consumer.
