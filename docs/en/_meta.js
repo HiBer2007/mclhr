@@ -1,6 +1,9 @@
 export default {
   index: 'Overview',
-  users: 'Users / Server Operators',
-  'pack-authors': 'Modpack Authors',
-  developers: 'Developers',
+  architecture: 'Architecture',
+  features: 'Features',
+  api: 'API',
+  abi: 'ABI',
+  integration: 'Integration',
+  examples: 'Examples',
 }

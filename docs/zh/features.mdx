@@ -1,0 +1,197 @@
+---
+title: 功能介绍
+description: mclhr 的库解析、JavaFX、Minecraft 启动计划、加载器驱动、外部 mod 目录、物化同步、完整性检查、日志与 Agent/CLI 能力清单。
+audience: developers
+package: mclhr
+version: 2.2.0
+toc: true
+---
+
+本页按能力而不是按命令组织。每一项都标注它解决什么问题、边界在哪、怎么验证；没实现的能力集中放在最后一节，避免读者从缺失里推断出错误期待。
+
+## 一、多 store 库解析
+
+坐标是 `group:artifact:version[:classifier]`，也接受 `@sha1` 与 `?optional` 两个后缀。同一个坐标在不同布局下对应不同文件名：扁平仓是 `group_artifact_version[-classifier].jar`（group 的点替换成下划线），Maven 仓是 `group/path/artifact/version/artifact-version[-classifier].jar`。
+
+store 是一条有序查找链。`Mclhr.builder().store(...)`、`.maven(...)`、`.stores(...)`、`.storesOf(...)` 都只是往链上追加，先加的优先级高；`FlatStore` 与 `MavenStore` 可以任意混排，也可以实现 `MclhrStore` 接入自定义布局。
+
+```mermaid
+flowchart LR
+    C["坐标 group:artifact:version"] --> S1["扁平仓：实例共享库"]
+    S1 -->|"未命中"| S2["Maven 仓：libraries"]
+    S2 -->|"未命中"| S3["自定义 store"]
+    S3 -->|"仍未命中"| M{"optional 或 allowMissing"}
+    M -->|"是"| Skip["跳过并继续下一个库"]
+    M -->|"否"| Fail["抛出找不到库，列出已查 store"]
+    S1 -->|"命中"| V{"声明了 sha1"}
+    S2 -->|"命中"| V
+    S3 -->|"命中"| V
+    V -->|"匹配"| Ok["返回 jar 路径"]
+    V -->|"不匹配"| Bad["抛出 SHA-1 不匹配"]
+```
+
+几个容易被忽略的细节：
+
+- 解析单个库时会先试版本 JSON 的 `downloads.artifact.path`（通过 `findPath`），再退回坐标推导，因为个别库的权威路径与坐标算出来的不一致；
+- `sha1` 只在声明时校验，没写就不算哈希，避免对大量本地库做无意义 IO；
+- `optional=true` 的库缺失时返回 `null` 而不是抛错，适合 intermediary 这类「缺了也能启动」的条目；
+- 找不到时的错误信息会同时给出坐标、期望文件名与全部 store 的描述，排障不需要猜路径。
+
+清单 `mclhr.json` 支持两种写法：推荐 `modules` 数组，每项有 `id` 与 `libraries`；兼容写法是顶层直接写 `libraries`，会被当作名为 `default` 的单个模块。库条目支持 `sha1` 与 `optional`。CLI 侧的 `--store` 可以重复，顺序即优先级，`--allow-missing` 等价于全局放宽缺失策略。
+
+## 二、JavaFX 解析
+
+JavaFX 不是 core 的依赖，而是一个可选扩展，因为只有需要它做界面的启动器才会用到。`JavaFxSupport.resolve(store, legacyCacheHome, progress)` 先扫共享库仓里的 jar，文件名匹配 `javafx-(base|graphics|controls)`（允许 `org_openjfx_` 前缀），跳过 `-sources` 与 `-javadoc`；仓里一个都没找到时才回退到旧版 HMCL 缓存的 `dependencies/<platform>/openjfx` 目录。两边都没有就抛错，错误信息里带 store 与 legacyCache 两个路径。
+
+`JavaFxSupport.coordinates(version, classifier)` 只是把三个标准模块的坐标拼出来，方便写进清单，它不做版本判定。多版本混载需要调用方自己处理，例如按当前 JVM 主版本过滤，这也是宿主侧最容易漏掉的一步。
+
+## 三、Minecraft 启动计划
+
+这是 `ext.minecraft` 的主体：把「一个安装目录」变成「一条命令行」。模型层复刻了 Mojang 的规则语义——没有任何 `rules` 时允许，有 `rules` 时默认不允许、最后一条匹配者胜出，匹配项覆盖 `os.name`、`os.arch`、`os.version` 与 `features`。`natives` 的两种历史形态都支持：老式 `natives` 映射（主 jar 进 classpath，另配一个 native jar 解压）与新式平台分类条目（只解压、不进 classpath）。混在一起会导致 Windows 上加载 Linux 原生库，所以分流是显式的。
+
+版本 JSON 的 `inheritsFrom` 逐层合并，库按 `group:artifact[:classifier]` 去重、子版本覆盖父版本；`arguments.jvm` 与 `arguments.game` 支持字符串与 `{rules, value}` 两种写法；`minecraftArguments` 这种旧格式按空格分词后同样过一遍占位符表。占位符保留 `version_name`、`game_directory`、`library_directory`、`assets_root`、`primary_jar`、`classpath_separator` 等标准项，未解析的键会被记录下来并以告警形式回传，而不是静默拼出一条错命令。
+
+安装器生成的参数文件是另一条契约：Forge 与 NeoForge 把 `-p`、`-DlegacyClassPath`、`-DlibraryDirectory`、`--add-opens` 全写进 `win_args.txt` 或 `unix_args.txt`。解析器按平台选文件、按平台选路径分隔符（Windows 用分号，其他用冒号），把其中的相对路径全部绝对化，这样工作目录不必等于安装根；它还支持双引号包裹，用来处理带空格的安装路径。`-jar` 之后的所有 token 都当成程序参数，这是 shim jar 契约必需的。
+
+四代启动契约共用同一条流水线，但走不同分支：
+
+```mermaid
+flowchart TD
+    Req["LaunchRequest"] --> Side{"side"}
+    Side -->|"client"| Json["版本 JSON：rules、natives、arguments"]
+    Side -->|"server"| Args{"安装器 args 文件存在"}
+    Args -->|"存在"| Af["ArgsFile：绝对化路径、拆 classpath 与模块路径"]
+    Args -->|"不存在"| Kind{"加载器家族"}
+    Kind -->|"Fabric 或 Quilt"| Knot["KnotServer 加 intermediary"]
+    Kind -->|"原版"| Van["net.minecraft.server.Main"]
+    Kind -->|"Forge 或 NeoForge"| Need["要求安装器 args 文件"]
+    Json --> Plan["LaunchPlan"]
+    Af --> Plan
+    Knot --> Plan
+    Van --> Plan
+    Need --> Plan
+```
+
+| 形态 | 典型版本 | 主类与关键参数 |
+| --- | --- | --- |
+| 原版 / Fabric | 全版本 | `-cp` 加主类；Fabric 服务端用 `KnotServer`，补 `-Dfabric.gameJarPath` |
+| Forge LaunchWrapper | 1.16 及更早 | 库加 `minecraftArguments`，`--tweakClass` 由加载器处理 |
+| Forge Bootstraplauncher | 1.17 至 1.21 | `-p` 模块路径、`ALL-MODULE-PATH`、`-DlegacyClassPath`、`-DlibraryDirectory` |
+| Forge shim | 26.x | 参数只剩几项，`-jar forge-版本-shim.jar`，classpath 由 shim 自算 |
+| NeoForge | 20.x 与 26.x | 早期同 Bootstraplauncher；26.x 是普通 classpath 加 `startup` 主类 |
+
+计划产物是纯数据：主类、JVM 参数、程序参数、工作目录、classpath、模块路径、native 解压清单。宿主可以打印成命令行、写 argfile、生成 bat、输出 JSON，也可以先生成 agent 计划。
+
+## 四、加载器驱动
+
+驱动是「某个加载器家族期望什么输入」的适配器。core 在规划相位派发 `ComposeLaunch`，在 agent 相位派发 `ApplyJvm`，驱动只往草稿里追加数据。
+
+| 加载器 | 规划相位贡献 | agent 相位 | 额外 mod 目录 |
+| --- | --- | --- | --- |
+| Fabric / Quilt | `KnotServer`、`intermediary`、`fabric.gameJarPath` | `fabric.addMods` | 支持目录 |
+| NeoForge 20.x / 26.x | `libraryDirectory` | 同左 | 目录展开为 jar 列表 |
+| Forge 1.17 至 26.x | `libraryDirectory` | 同左 | 无等价属性，只告警 |
+
+驱动的匹配条件是主类前缀，不是一个注册表里的「加载器名字」：Fabric 匹配 `net.fabricmc.loader`，Forge 匹配 `cpw.mods.bootstraplauncher.BootstrapLauncher` 或 `net.minecraftforge.bootstrap` 前缀，NeoForge 匹配 `net.neoforged.fml.startup` 前缀，规划相位还会额外看库里有没有 `net.neoforged` 组。这样即使版本 JSON 的写法变了，驱动仍然按语义匹配。
+
+驱动也可以只做「观察者」：Forge 在收到额外 mod 目录时会明确告警「没有等价属性，请物化到 mods/」，而不是假装成功。这条行为在服务端排障时非常有用，因为它把「配置错了」和「加载器不支持」区分开。
+
+驱动的来源与优先级是：`--drivers` 或 `-Dmclhr.drivers` 指定的目录、实例的 `.mclhr/drivers`、core 内嵌的三个驱动；`--no-drivers` 与 `-Dmclhr.noDrivers=true` 强制使用内置分支。内嵌驱动保证默认配置可用，显式目录保证可以替换单个驱动做灰度。
+
+## 五、额外 mod 目录
+
+`--mod-dir` 可以重复，含义只是「这些目录也是模组来源」，怎么让加载器看见由驱动决定。
+
+```mermaid
+flowchart LR
+    M["--mod-dir 目录列表"] --> D{"加载器"}
+    D -->|"Fabric"| FA["fabric.addMods：目录列表，按路径分隔符拼接"]
+    D -->|"NeoForge"| NF["fml.modFolders：目录展开成 jar 文件列表"]
+    D -->|"Forge"| FG["无等价属性：告警并要求物化"]
+    FA --> Load["加载器自行扫描与加载"]
+    NF --> Load
+    FG --> Sync["mc mods sync 投影进 mods/"]
+    Sync --> Load
+```
+
+NeoForge 这里有个坑：`fml.modFolders` 接受的是 jar 文件路径，`InDevFolderLocator` 直接按文件处理，传目录会得到「不是合法模组文件」。驱动把每个目录展开成其中的 `*.jar`，空的目录会告警而不是静默跳过。Fabric 的 `fabric.addMods` 正好相反，接受目录本身。这两个差异都由驱动吸收，宿主只需要给出目录。
+
+## 六、mod 目录 catalog 与 mc mods sync
+
+有些加载器只认固定位置。`ModCatalog` 因此提供一个「物化视图」：把任意来源目录里的 jar 投影到实例的 `mods/` 下，来源、方式与优先级都可配置。
+
+来源有两部分：`<instance>/.mclhr/mods.json` 里的 `sources` 数组（每项有 `path`、`mode`、`priority`），以及命令行 `--mod-dir` 给的目录（默认优先级 1000）。两者合并去重后按优先级降序处理，先到先得；同名文件在低优先级来源里会被记为冲突而不是覆盖。
+
+```mermaid
+flowchart TD
+    Src["来源目录按优先级降序"] --> Jar["逐个 jar 计算 SHA-256"]
+    Jar --> Seen{"同名 jar 已投影"}
+    Seen -->|"是"| Collide["记录同名冲突，跳过"]
+    Seen -->|"否"| Id{"modId 已出现"}
+    Id -->|"是"| Dup["保留第一个并记录"]
+    Id -->|"否"| Mode{"物化方式"}
+    Mode -->|"link"| Link["硬链接，跨卷失败退回复制"]
+    Mode -->|"copy"| Copy["复制"]
+    Mode -->|"symlink"| Sym["符号链接"]
+    Link --> State["写入 .mclhr/materialized.json"]
+    Copy --> State
+    Sym --> State
+    State --> Prune{"--prune"}
+    Prune -->|"是"| Clean["只删自己创建且哈希未变的目标"]
+    Prune -->|"否"| Done["完成"]
+    Clean --> Done
+```
+
+实现上有几条保守规则：永不修改源 jar，永不解包嵌套 jar；目标位置已有同名不同内容的文件时只告警、不覆盖；状态文件记录名称、来源、SHA-256 与方式，清理时只动自己创建且内容未变的目标，用户改过的文件保留并告警；幂等，同源同哈希再次运行只报已存在。`--dry-run` 走完整判断但不落盘，`--prune` 处理来源已消失的条目。
+
+每次同步都会打印一份报告：首行是条目数与清理数，随后逐条给出动作与来源。动作集合是 `LINKED`、`COPIED`、`SYMLINKED`、`EXISTING`、`DUPLICATE_ID`、`NAME_COLLISION`、`STALE`、`REPLACED`、`SKIPPED`。出现同名冲突或跳过时报告不算通过，退出码为 1，脚本可以据此中断。`--materialize` 则把「先同步再启动」合成一步，`plan` 与 `run` 都支持。
+
+## 七、完整性检查
+
+检查只回答制品级问题，并且只比较「同一个系统类加载器可见的集合」。
+
+| 检查 | 规则 | 级别 |
+| --- | --- | --- |
+| 存在 | classpath、模块路径、natives 条目必须是普通文件 | 错误 |
+| 可读 | 必须能被 `ZipFile` 打开 | 错误 |
+| 损坏 | 条目读取失败；`--deep` 时全量读取内容 | 错误 |
+| 声明类缺失 | 主类与声明的类必须在 classpath 并集或模块路径索引里 | 错误 |
+| 服务实现缺失 | `META-INF/services` 里的实现类找不到 | 告警 |
+| 类重复 | 同名 class 在 classpath 内部出现两次 | 错误 |
+
+排除项是明确的：平台分类 jar（`-linux-`、`-windows-`、`-aarch_64` 等）、`META-INF/versions/` 下的多版本类、`module-info.class`、natives 与模块路径都不参与重复比较。原因是它们天然属于不同的可见集合，报出来只会训练用户忽略报告。
+
+报告首行是汇总：多少个 jar、多少个类、多少处重复、多少错误与告警；随后逐条给 kind 与涉及文件。`mc check` 只看报告，失败退出码 1；`plan` 与 `run` 默认内联同一套检查，`--no-check` 是操作者明确的逃生开关。
+
+## 八、驱动校验
+
+每个被加载的驱动都会记录大小与 SHA-256。`mc drivers --write-hashes <file>` 写出清单，格式是每行「哈希、两个空格、jar 文件名」，与 `sha256sum` 一致；`mc drivers --verify <file>` 逐项比对，输出 `OK`、`MISMATCH`（附期望与实际）、`MISSING`（清单里有、实际没加载）与 `EXTRA`（实际加载了、清单里没有），有失败即退出码 1。
+
+这条能力目前是完整性校验而不是签名校验：它保证「同一个 jar 内容一致」，不保证「这个 jar 来自谁」。内嵌驱动解压后同样参与计算，所以默认配置也能被校验。
+
+## 九、日志
+
+`MclhrLog.get(...)` 返回 `MclhrLogger`，支持 SLF4J 风格的 `{}` 占位符，并带 `infof`、`warnf`、`debugf`、`tracef` 这几种便捷方法。输出解析顺序是三级：宿主通过 `MclhrLog.setSink` 安装的 sink、反射桥接的 SLF4J、stderr。Minecraft 环境通常带 log4j 的 SLF4J 实现，于是日志自然进入游戏日志。
+
+级别用 `-Dmclhr.log.level=TRACE|DEBUG|INFO|WARN|ERROR|OFF` 控制，默认 INFO。约定是扫描与加载路径全程可见：逐项明细在 DEBUG，汇总在 INFO，不允许「既不报错也不输出」。`--verbose` 等价于把 CLI 调到 DEBUG。agent 的输出统一带 `[mclhr-agent]` 前缀，最后一行汇总应用了多少 classpath、多少属性与多少 opens/exports。
+
+## 十、Agent 与 CLI
+
+同一个 jar 同时是 CLI 与 agent：manifest 里 `Main-Class` 指向 CLI，`Premain-Class` 与 `Agent-Class` 指向 `MclhrAgent`，并声明可重定义模块。agent 读取计划 JSON 后在 premain 做四件事：应用系统属性、用 `appendToSystemClassLoaderSearch` 追加 classpath 并同步改写 `java.class.path`、用 `Instrumentation.redefineModule` 应用 opens 与 exports、以及派发 `ApplyJvm` 让驱动补充属性与额外 classpath。驱动来源与 CLI 一致：`-Dmclhr.drivers` 指定的目录优先，未指定时用内嵌驱动，`-Dmclhr.noDrivers=true` 关闭该相位；没有驱动处理 `ApplyJvm` 时直接按原计划继续。
+
+模块开放应用后会自检 `isOpen` 与 `isExported`，因为 `redefineModule` 的参数顺序是「额外读取、额外导出、额外开放」，传反了会出现「日志说成功、加载器仍然抛不可访问」的假象。Forge 1.17 至 1.21 的 200 多个参数可以因此收敛成模块路径加主类，Fabric 甚至能做到命令行完全没有 `-cp`。
+
+CLI 分两组。第一组是库相关：`resolve` 输出路径、`classpath` 输出一行类路径、`javafx` 解析 JavaFX。第二组是 `mc` 子命令：`info`、`plan`、`run`、`check`、`mods`、`mods sync`、`doctor`、`drivers`。`plan` 的 `--print` 支持 `command`、`argfile`、`bat`、`desc`、`json`、`agent` 六种形态；`run` 默认是「无头验证器」：转发子进程输出，命中 `--stop-on` 标记后反复向 stdin 写 `stop` 让服务端优雅退出，命中标记即返回 0，超时由看门狗强制结束。
+
+退出码约定是稳定的，脚本可以依赖：0 表示成功，1 表示用法错误或校验不通过，2 表示运行期异常（命令与参数解析错误也是 2），`run` 返回子进程退出码、命中停止标记返回 0、被中断返回 130。
+
+## 十一、明确的非功能
+
+以下能力不在范围内，看到了也不应该期待：
+
+- 不下载任何东西：不解析 POM、不做传递依赖、不做 Maven 版本范围求解，`plan` 只报缺哪个库；
+- 不做加载器语义判断：side 过滤、能力缺口、mod id 判重、依赖冲突、加载顺序都不在预检里；
+- 不碰模组运行时：不把 `mods/` 的 jar 加进 classpath，不解包 JarJar 与 JiJ，不重映射、不打 Mixin 补丁、不替换 mod jar 的文件名；
+- 不做版本管理：不列出可安装版本、不合并 profile、不管账号与资源下载；
+- 不是启动器界面：没有窗口、没有实例列表、没有下载队列；
+- 验证范围有限：客户端只有单元测试与 Fabric 服务端复用验证，Forge 1.12 与 Quilt 未实测，非 Windows 平台未实跑。

@@ -1,0 +1,542 @@
+---
+title: mclhr API
+description: mclhr 的源码级 Java API：Mclhr 门面、库解析、Minecraft 启动计划、驱动注册、mod 同步与完整性检查、Agent 计划与日志。
+audience: developers
+package: mclhr
+version: 2.2.0
+toc: true
+---
+
+本页面向**把 mclhr 当作库使用的集成方**：启动器、构建脚本、测试工具，以及需要内嵌 mclhr 的其它 JVM 程序。这里只讲源码级调用——你会 import 哪些类、按什么顺序调用、拿到的对象是什么形态、失败时抛什么异常。二进制层面的契约（驱动 jar 怎么被加载、`DriverClassLoader` 与 ServiceLoader 的细节、什么改动算破坏）在 [ABI](abi) 页，驱动作者应当先读那一页。
+
+mclhr 不提供面向玩家的功能，也不提供「下载器」或「依赖求解器」：它只负责**坐标到文件**、**版本 JSON / 安装器 args 到启动计划**，以及**把加载器差异交给驱动**。类加载、remap、Mixin、单 mod 补丁属于加载器本身。
+
+这个边界决定了 API 的形状：库解析层只认识坐标与 store，不认识 Minecraft；Minecraft 层只认识版本元数据与启动契约，不认识具体加载器的内部；加载器层只通过 `mclhr-ld-spi` 的总线贡献数据。三层之间没有反向依赖，所以你可以只引入 core 用库解析，也可以只实现一个驱动而不碰 `ext.minecraft`。
+
+```mermaid
+flowchart LR
+    H["宿主：启动器 / 工具"] --> A["Mclhr 门面<br/>库解析"]
+    H --> B["LaunchPlanner<br/>启动计划"]
+    H --> C["DriverRegistry<br/>驱动与总线"]
+    H --> D["ModCatalog / IntegrityChecker<br/>物化与预检"]
+    H --> E["AgentPlan / MclhrLog<br/>Agent 与日志"]
+    A --> R["MclhrResolver + MclhrStore"]
+    B --> P["LaunchPlan（纯数据）"]
+    C --> S["mclhr-ld-spi 契约"]
+    B --> S
+```
+
+## 一、依赖与入口
+
+三个构件，各有明确职责：
+
+| 构件 | 默认坐标 | 内容 | 谁会依赖它 |
+| --- | --- | --- | --- |
+| `mclhr` | `com.hibernet:mclhr:2.2.0` | 门面、解析器、`ext.minecraft`、`agent`、驱动注册表、完整性检查 | 集成方 |
+| `mclhr-ld-spi` | `com.hibernet:mclhr-ld-spi:2.2.0` | `Driver`、总线、DTO、日志 API | 驱动作者（`compileOnly`） |
+| 驱动 jar | `com.hibernet:mclhr-driver-fabric:2.2.0` 等 | 单个加载器家族的适配 | 一般不直接依赖 |
+
+core 的 `jar` 任务会把 `mclhr-ld-spi` 的类**内嵌**进 `mclhr-2.2.0.jar`，并把三个驱动放进 `mclhr/drivers/`。因此集成方只依赖 core 就能拿到全部 `com.hibernet.mclhr.ld.*` 类型；不要再把 `mclhr-ld-spi` 与 core 一起放在同一个 classpath 上，否则同一个类会出现两份，`IntegrityChecker` 会把它们报成 `duplicate-class`。
+
+```kotlin
+dependencies {
+    // 集成方：只需要 core（ld-spi 已内嵌）
+    implementation("com.hibernet:mclhr:2.2.0")
+
+    // 驱动作者：只编译期依赖契约，绝不打包进驱动 jar
+    compileOnly("com.hibernet:mclhr-ld-spi:2.2.0")
+}
+```
+
+坐标只是 Gradle 的 `group:name:version` 推导结果；仓库里没有发布插件，实际从哪个仓库拉取由使用方决定。运行时要求 JDK 17 及以上，mclhr 本身零第三方依赖。
+
+## 二、`Mclhr` 门面：坐标到文件
+
+`Mclhr` 是库解析的主要入口，内部持有一个 `MclhrResolver`。构造只能用 `Mclhr.builder()`：
+
+```java
+import com.hibernet.mclhr.Mclhr;
+import com.hibernet.mclhr.MclhrManifest;
+
+import java.nio.file.Path;
+import java.util.List;
+
+Mclhr mclhr = Mclhr.builder()
+        .store(Path.of("instance-libraries"))        // 扁平仓，优先级最高
+        .maven(Path.of("instance", "libraries"))     // Maven 仓，优先级次之
+        .store(Path.of("shared-libraries"))          // 再挂一个扁平仓
+        .build();
+
+List<Path> jars = mclhr.resolveCoordinates(List.of(
+        "org.example:engine:1.0",
+        "org.openjfx:javafx-base:17.0.13:win"));
+
+String classpath = mclhr.classpath(MclhrManifest.parse(json));
+```
+
+Builder 方法一览（顺序即优先级，先命中先返回）：
+
+| 方法 | 说明 |
+| --- | --- |
+| `Builder store(Path store)` | 追加一个扁平仓（`MclhrStore.flat`）；传 `null` 忽略 |
+| `Builder store(MclhrStore store)` | 追加任意布局的仓；传 `null` 忽略 |
+| `Builder maven(Path root)` | 追加 Maven 布局仓（`MclhrStore.maven`） |
+| `Builder stores(List<Path> stores)` | 按顺序追加多个扁平仓 |
+| `Builder storesOf(List<MclhrStore> stores)` | 按顺序追加多个自定义仓 |
+| `Builder allowMissing()` | 缺失库返回 `null` 而不是抛异常 |
+| `Mclhr build()` | 构造 `MclhrResolver` 并返回门面 |
+
+门面自身的 API：
+
+| 方法 | 返回 | 行为 |
+| --- | --- | --- |
+| `MclhrResolver resolver()` | `MclhrResolver` | 暴露底层解析器（线程安全，可复用） |
+| `List<Path> resolve(MclhrManifest)` | 全部库的 jar | 按模块声明顺序展开，跳过 `null` |
+| `List<Path> resolveModule(MclhrManifest, String)` | 单个模块的 jar | 模块不存在时返回空列表 |
+| `List<Path> resolveLibraries(List<MclhrLibrary>)` | jar 列表 | 直接解析坐标对象 |
+| `List<Path> resolveCoordinates(List<String>)` | jar 列表 | 逐个 `MclhrLibrary.parse` 后解析 |
+| `Path resolveCoordinate(String)` | 单个 jar | 缺失且允许跳过时返回 `null` |
+| `String classpath(MclhrManifest)` | classpath 字符串 | 用 `File.pathSeparator` 连接 |
+| `String classpath(MclhrManifest, String separator)` | classpath 字符串 | 自定义分隔符，便于测试固定输出 |
+
+解析语义只有三条，值得记牢：
+
+1. **按 store 顺序查找**，每个 store 只回答「有没有这个文件」；
+2. 命中后若坐标声明了 `sha1`，**读文件算 SHA-1 再比对**，不匹配直接失败；
+3. 缺失时看 `optional()` 与 `allowMissing()`：任一为真就跳过，否则抛 `MclhrException`。
+
+```mermaid
+flowchart TB
+    A["resolve / resolveCoordinates"] --> B["按优先级遍历 store"]
+    B --> C{"store.find 命中"}
+    C -->|"否"| D{"还有下一个 store"}
+    D -->|"是"| B
+    D -->|"否"| E{"optional 或 allowMissing"}
+    E -->|"是"| F["返回 null，resolveAll 跳过该项"]
+    E -->|"否"| G["抛 MclhrException：找不到库"]
+    C -->|"是"| H{"坐标声明 sha1"}
+    H -->|"否"| I["返回 Path"]
+    H -->|"是"| J{"SHA-1 相同"}
+    J -->|"是"| I
+    J -->|"否"| K["抛 MclhrException：SHA-1 不匹配"]
+```
+
+## 三、清单、坐标与自定义 store
+
+`MclhrManifest.parse(String)` 只接受两种顶层形态：
+
+```json
+{
+  "modules": [
+    {
+      "id": "game",
+      "libraries": [
+        { "group": "org.example", "artifact": "engine", "version": "1.0" },
+        { "group": "org.openjfx", "artifact": "javafx-base", "version": "17.0.13",
+          "classifier": "win", "sha1": "0123456789abcdef0123456789abcdef01234567" }
+      ]
+    }
+  ]
+}
+```
+
+- 顶层有 `modules` 时按模块解析；`id` 缺省为 `default`；
+- 顶层只有 `libraries` 时整体视为一个名为 `default` 的模块；
+- 两者都没有、或根节点不是对象，抛 `MclhrException`；
+- `modules[].optional` 目前**只被解析保存**，解析器不会因此跳过模块。
+
+清单对象的公开面很小，够用即可：`modules()` 返回不可变的模块列表，`libraries()` 按声明顺序展开全部库，`libraries(String moduleId)` 取单个模块（不存在时返回空列表），静态 `parse(String json)` 负责反序列化。`MclhrModule` 是记录类型 `MclhrModule(String id, List<MclhrLibrary> libraries, boolean optional)`，构造时会复制库列表，因此拿到手后不能靠修改列表影响解析。
+
+坐标字符串的语法由 `MclhrLibrary.parse(String)` 定义：
+
+```text
+group:artifact:version[:classifier][?optional][@sha1]
+```
+
+字段与 JSON 键一一对应：`classifier` 影响扁平文件名（`-win` 后缀）与 Maven 路径；`sha1` 是 40 位十六进制；`optional` 让缺失可跳过。注意解析顺序是**先切 `@sha1`、再识别 `?optional`**，所以 `?optional` 必须写在 `@` 之前；写成 `group:artifact:version@sha1?optional` 时，整段 `sha1?optional` 会被当成哈希值，从而必然校验失败。
+
+| 辅助方法 | 用途 |
+| --- | --- |
+| `MclhrLibrary.coordinate()` | 还原 `group:artifact:version[:classifier]` |
+| `MclhrLibrary.fileName()` | 扁平文件名，`group` 的点换成下划线 |
+| `MclhrLibrary.mavenPath()` | Maven 相对路径，供 `MavenStore` 使用 |
+
+内置两种 `MclhrStore`；接口只有三个方法，第三个是可选的 `findPath`：
+
+```java
+public interface MclhrStore {
+    Path find(MclhrLibrary library);                 // 找不到返回 null
+    default Path findPath(String relativePath) { return null; }
+    String describe();                               // 用于错误信息与日志
+}
+```
+
+`FlatStore` 按 `group_artifact_version[-classifier].jar` 找文件；`MavenStore` 按 `group/path/artifact/version/artifact-version[-classifier].jar` 找文件，并实现 `findPath` 来支持版本 JSON 里 `downloads.artifact.path` 这种「权威路径与坐标推导不一致」的少数库。自定义仓只需要保证实现是无状态或线程安全的：
+
+```java
+public final class InstanceStore implements MclhrStore {
+    private final Path root;
+
+    public InstanceStore(Path root) {
+        this.root = root;
+    }
+
+    @Override
+    public Path find(MclhrLibrary library) {
+        Path candidate = root.resolve(library.mavenPath());
+        return java.nio.file.Files.isRegularFile(candidate) ? candidate : null;
+    }
+
+    @Override
+    public String describe() {
+        return "instance(" + root + ")";
+    }
+}
+```
+
+混排是常态：实例 `libraries/` 用 Maven 仓，启动器自己的共享库用扁平仓，调用顺序决定谁先命中。把实例仓放在前面，是为了让「这个实例专门安装的库」优先于「全局共享库」；反过来把共享仓放前面，会让所有实例都被共享库版本覆盖，通常不是想要的结果。
+
+### 直接使用 `MclhrResolver`
+
+门面只是薄封装，需要按相对路径解析、或想在多个组件间复用同一个解析器时，可以直接用 `MclhrResolver`：
+
+| 成员 | 说明 |
+| --- | --- |
+| `MclhrResolver(List<MclhrStore> stores, boolean failOnMissing)` | 构造时复制列表，过滤 `null` |
+| `List<MclhrStore> stores()` | 不可变视图，保持优先级顺序 |
+| `Path resolve(MclhrLibrary)` | 单库；缺失且允许跳过时返回 `null` |
+| `Path resolve(MclhrLibrary, String relativePath)` | 先按相对路径找（Maven 仓的 `findPath`），找不到再按坐标找 |
+| `List<Path> resolveAll(List<MclhrLibrary>)` | 批量，跳过 `null` |
+| `static String sha1(Path)` | 计算文件 SHA-1，供宿主自己做一致性比较 |
+
+`resolve(library, relativePath)` 是版本 JSON 场景的关键：Minecraft 的 `downloads.artifact.path` 是权威路径，个别库（例如 Forge 的 `server-<version>-extra.jar`）与坐标推导结果不同，所以先试路径、再退坐标。相对路径只在实现了 `findPath` 的 store 上生效，扁平仓会直接跳过这一步。
+
+解析器是线程安全的：内部 store 列表在构造时复制，`resolve` 不写共享状态。但如果自定义 `MclhrStore` 有可变缓存，线程安全由实现方负责。
+
+## 四、`MclhrLoader`：把 jar 交给宿主
+
+`MclhrLoader` 不决定注入方式，只负责「解析 + 逐个回调」。宿主用 `JarConsumer` 决定是 `Instrumentation.appendToSystemClassLoaderSearch`、`URLClassLoader.addURL`，还是别的机制。
+
+```java
+int loaded = MclhrLoader.loadManifest(
+        Path.of("mclhr.json"),
+        List.of(Path.of("shared-libraries")),
+        jar -> instrumentation.appendToSystemClassLoaderSearch(new JarFile(jar.toFile())),
+        (message, percent) -> System.out.println(percent + "% " + message));
+```
+
+| 方法 | 说明 |
+| --- | --- |
+| `loadManifest(Path, List<Path>, JarConsumer)` | 读清单并解析，无进度回调 |
+| `loadManifest(Path, List<Path>, JarConsumer, MclhrProgress)` | 同上，逐步回调 0–100 |
+| `loadCoordinates(List<String>, List<Path>, JarConsumer)` | 按坐标解析后回调 |
+| `loadCoordinates(List<String>, List<Path>, JarConsumer, MclhrProgress)` | 同上，带进度 |
+
+`MclhrProgress` 是函数式接口，`MclhrProgress.NONE` 是空实现；百分比由 mclhr 给出（10 之后按已加载数量线性增长到 100）。
+
+## 五、Minecraft 启动计划
+
+`ext.minecraft` 把一个安装目录变成 `LaunchPlan`。它是纯数据：不启动进程、不写文件、不改注册表；打印、断言、生成 agent 计划都在这一层完成。
+
+```java
+import com.hibernet.mclhr.bus.DriverRegistry;
+import com.hibernet.mclhr.ext.minecraft.LaunchPlan;
+import com.hibernet.mclhr.ext.minecraft.LaunchPlanner;
+import com.hibernet.mclhr.ext.minecraft.LaunchRequest;
+import com.hibernet.mclhr.ext.minecraft.PlanResult;
+
+Path instance = Path.of("instances", "forge-1.20.1");
+DriverRegistry drivers = DriverRegistry.loadBundled();
+LaunchPlanner planner = new LaunchPlanner(instance, drivers);
+
+LaunchRequest request = new LaunchRequest()
+        .versionId("1.20.1-forge-47.4.29")
+        .side(LaunchRequest.Side.SERVER)
+        .platform("windows")
+        .addModDirectory(Path.of("D:/shared-mods"))
+        .addProgramArg("nogui")
+        .checkIntegrity(true);
+
+PlanResult result = planner.planDetailed(request);
+LaunchPlan plan = result.plan();
+for (String warning : result.warnings()) {
+    System.err.println("[warn] " + warning);
+}
+List<String> command = plan.command(Path.of("C:/Java/jdk-17/bin/java.exe"));
+```
+
+`LaunchRequest` 是可变链式对象，所有 setter 返回自身：
+
+| 方法 | 默认值 | 说明 |
+| --- | --- | --- |
+| `side(LaunchRequest.Side)` | `CLIENT` | 客户端 / 服务端，决定后续分支 |
+| `versionId(String)` | 自动选 | 空值时 `versions/` 下按名字取最后一个 |
+| `platform(String)` | 由 `os.name` 归一化 | `windows` / `linux` / `osx` |
+| `gameDir(Path)` | 实例根 | `${game_directory}` 等占位符 |
+| `nativesDir(Path)` | `natives/<versionId>` | native 解压目标 |
+| `mainClassOverride(String)` | `null` | 覆盖版本 JSON 与驱动给出的主类 |
+| `feature(String, boolean)` | 空 | `rules` 里的 `features` 条件 |
+| `placeholder(String, String)` | 空 | 追加自定义占位符 |
+| `addJvmArg(String)` / `addProgramArg(String)` | 空 | 追加参数（排在生成参数之后） |
+| `addModDirectory(Path)` | 空 | 额外 mod 目录，由驱动翻译 |
+| `checkIntegrity(boolean)` | `true` | 规划完成后是否跑完整性检查 |
+| `deepCheck(boolean)` | `false` | 是否全量读取 jar 条目做 CRC 校验 |
+
+`LaunchPlanner` 的公开方法：构造函数 `LaunchPlanner(Path instanceRoot)` 与 `LaunchPlanner(Path instanceRoot, DriverRegistry drivers)`；访问器 `instanceRoot()`、`librariesDirectory()`、`resolver()`；`version(String id)` 返回 `VersionMeta`；`planDetailed(LaunchRequest)` 返回 `PlanResult`；`plan(LaunchRequest)` 只返回 `LaunchPlan`。
+
+`PlanResult` 是记录类型 `PlanResult(LaunchPlan plan, List<String> warnings)`；告警包括「客户端 jar 不存在」「未解析的占位符」「未找到 intermediary」等非致命问题。是否把告警升级成错误由宿主决定。
+
+`LaunchPlan` 的公开面：
+
+| 方法 | 返回 | 说明 |
+| --- | --- | --- |
+| `jvmArgs()` | `List<String>` | JVM 参数（已替换 `-cp` 的值） |
+| `mainClass()` | `String` | 主类；jar 模式可能为 `null` |
+| `programArgs()` | `List<String>` | 程序参数 |
+| `workingDirectory()` | `Path` | 工作目录 |
+| `classpath()` | `List<Path>` | 已去重的 classpath |
+| `modulePath()` | `List<Path>` | `-p` 模块路径（来自 args 文件时非空） |
+| `natives()` | `List<NativeExtraction>` | native jar 与解压目标 |
+| `command(Path javaExecutable)` | `List<String>` | 完整命令行 |
+| `argFileText()` | `String` | Java `@argfile` 文本，必要时加引号 |
+| `windowsCommandLine(Path)` | `String` | 供展示/调试的单行命令 |
+| `describe()` | `String` | 人类可读摘要 |
+
+规划分两半：先在版本 JSON 上走「库 / rules / natives / 占位符」，再让驱动通过 `ComposeLaunch` 贡献差异。`LoaderKind.detect(mainClass, libraries)` 负责识别加载器家族；`FORGE_LEGACY`、`FORGE_MODERN`、`FORGE_SHIM`、`NEOFORGE`、`FABRIC`、`QUILT`、`VANILLA` 决定后续走哪条分支。
+
+客户端与服务端不是同一套流程。客户端必须能定位到版本 JSON：未提供 `versionId` 时，`versions/` 下按名字排序取最后一个含 `<id>.json` 的目录；一个都没有就报错。版本 JSON 的 `arguments.jvm` 里那条 `-cp ${classpath}` 要**替换值**而不是再追加一条；native 只生成解压计划，真正解压由宿主或 `NativeExtractor` 完成。服务端则优先找安装器生成的 `win_args.txt` / `unix_args.txt`：找到后按文件里的 `-p` / `-cp` / `-DlegacyClassPath` 原样构造计划，把所有相对路径绝对化，再让驱动补属性（例如 NeoForge 的 `fml.modFolders`）；找不到 args 文件时才退回版本 JSON，并且只支持 Fabric / Quilt 与 vanilla 服务端，Forge / NeoForge 会明确报错——它们的服务端契约写在安装器产物里，没有版本 JSON 可推。
+
+`LaunchRequest.checkIntegrity(true)`（默认）会让 `planDetailed` 在末尾调用 `IntegrityChecker`，失败时抛 `McException` 并把 `IntegrityReport.describe()` 拼进消息；只要计划、不要检查时传 `false`，或用 `plan()` 之外的路径自行检查。`deepCheck(true)` 会把每个 jar 条目读一遍，代价明显更高，适合发布前的冒烟测试。
+
+```mermaid
+sequenceDiagram
+    participant Host as 宿主启动器
+    participant Planner as LaunchPlanner
+    participant Meta as VersionMeta
+    participant Registry as DriverRegistry
+    participant Bus as DefaultMclhrBus
+    participant Check as IntegrityChecker
+    Host->>Planner: planDetailed(request)
+    Planner->>Meta: 读取版本 JSON 并合并 inheritsFrom
+    Planner->>Planner: 收集 classpath / natives / 占位符
+    Planner->>Registry: bus().handles(ComposeLaunch.class)
+    Planner->>Bus: dispatch(ComposeLaunch.INSTANCE, context)
+    Bus-->>Planner: LaunchDraft（主类 / 库 / 属性 / 参数）
+    Planner->>Check: check(CheckRequest)
+    Check-->>Planner: IntegrityReport
+    Planner-->>Host: PlanResult（plan + warnings）
+```
+
+## 六、驱动注册与总线
+
+驱动是独立 jar，通过 ServiceLoader 被发现；core 侧唯一的入口是 `DriverRegistry`。对集成方来说，通常只需要「加载 + 把注册表交给 `LaunchPlanner`」。
+
+```java
+DriverRegistry registry = DriverRegistry.load(List.of(Path.of("drivers")));
+for (DriverRegistry.DriverInfo info : registry.drivers()) {
+    System.out.println(info.id() + " " + info.version() + " " + info.sha256());
+}
+MclhrBus bus = registry.bus();
+```
+
+| 方法 | 说明 |
+| --- | --- |
+| `static DriverRegistry load(List<Path> directories)` | 扫描目录（不递归），每个 `*.jar` 加载一次 |
+| `static DriverRegistry loadBundled()` | 释放 core jar 内嵌驱动到临时目录后加载 |
+| `static Path bundledDirectory()` | 内嵌驱动所在临时目录；没有内嵌资源时返回 `null` |
+| `static List<String> bundledNames()` | 读取 `mclhr/drivers/index.txt` 的 jar 名 |
+| `static String sha256(Path)` | 计算 jar 的 SHA-256（供校验） |
+| `MclhrBus bus()` | 类型化操作总线 |
+| `List<DriverInfo> drivers()` | 已挂载驱动的快照 |
+| `int handlerCount()` | 已注册处理器总数 |
+
+`DriverInfo` 是记录类型 `DriverInfo(String id, String name, String version, String jar, int priority, long size, String sha256)`。
+
+总线侧只有三个动作：`subscribe`、`dispatch`、`handles`。驱动在 `mount` 里订阅；宿主一般不直接订阅，但可以派发：
+
+```java
+LaunchInput input = LaunchInput.builder()
+        .instanceRoot(instance)
+        .librariesDirectory(instance.resolve("libraries"))
+        .versionId("26.3-fabric")
+        .gameVersion("26.3")
+        .mainClass("net.fabricmc.loader.impl.launch.knot.KnotClient")
+        .side(Side.CLIENT)
+        .artifact(ArtifactRef.optional("net.fabricmc", "intermediary", "26.3"))
+        .build();
+
+LaunchDraft draft = registry.bus().dispatch(ComposeLaunch.INSTANCE,
+        new DriverContext(input, MclhrLog.get("host")));
+```
+
+`LaunchDraft` 与 `JvmDraft` 是驱动唯一能写的对象：
+
+| 草稿 | 方法 | 作用 |
+| --- | --- | --- |
+| `LaunchDraft` | `mainClass(String)` | 覆盖主类 |
+| `LaunchDraft` | `artifact(ArtifactRef)` | 追加库，规划器按 `relativePath` 或坐标解析 |
+| `LaunchDraft` | `property(String, String)` | 追加 `-D` 属性，已存在则不覆盖 |
+| `LaunchDraft` | `jvmArg(String)` / `programArg(String)` | 追加参数 |
+| `LaunchDraft` | `modDirectory(Path)` | 追加额外 mod 目录 |
+| `LaunchDraft` | `note(String)` | 进入 `PlanResult.warnings()` 的说明 |
+| `JvmDraft` | `property(String, String)` | 系统属性 |
+| `JvmDraft` | `extraClasspath(Path)` | 追加 classpath |
+| `JvmDraft` | `open(ModuleAccess)` / `export(ModuleAccess)` | JPMS 开放 / 导出 |
+| `JvmDraft` | `note(String)` | agent 日志说明 |
+
+两相的分工：`ComposeLaunch` 发生在启动器进程，产出命令行；`ApplyJvm` 发生在游戏 JVM 的 `premain`，直接改运行中的 JVM。同一个驱动通常两相都订阅，但各自只读匹配的输入——`DriverContext.input()` 在 agent 相位是 `null`，`DriverContext.jvm()` 在规划相位是 `null`。
+
+总线按 `(priority, driverId)` 升序执行，所有处理器共享同一个结果对象，所以后执行的驱动能看到前面写进去的属性与库；同优先级时按驱动 id 字典序，结果可复现。`handles(Class)` 是规划器的分支开关：没有任何驱动处理 `ComposeLaunch` 时，`LaunchPlanner` 返回 `null` 草稿并走内置 fallback。任一处理器抛 `DriverException` 或未检查异常都会立即失败，异常文本带驱动 id 与操作 id，便于定位是哪个 jar 的问题。
+
+```mermaid
+sequenceDiagram
+    participant Host as 宿主
+    participant Registry as DriverRegistry
+    participant Loader as DriverClassLoader
+    participant Driver as Driver 实现
+    participant Bus as DefaultMclhrBus
+    Host->>Registry: load(List of directories)
+    Registry->>Loader: 每个 jar 一个 child-first 加载器
+    Registry->>Loader: ServiceLoader.load(Driver.class, loader)
+    Loader-->>Registry: Driver 实例
+    Registry->>Driver: descriptor()
+    Registry->>Registry: 校验 apiVersion 与 id 唯一性
+    Registry->>Driver: mount(DriverBusView)
+    Driver->>Bus: subscribe(ComposeLaunch.class, priority, handler)
+    Host->>Bus: dispatch(ComposeLaunch.INSTANCE, context)
+```
+
+驱动注册的字节级约束（ServiceLoader 文件、父加载器暴露包、`apiVersion`、jar 布局）全部在 [ABI](abi) 页展开；这里只需要记住：**驱动只能贡献数据或抛 `DriverException`，不能 veto、不能替换流程、不能跳过其它驱动**。失败默认 fail-fast，异常消息里带 `driverId` 与操作 `id`。
+
+## 七、mod 同步与完整性检查
+
+`ModCatalog` 解决「加载器只认 `mods/`、而模组来自任意目录」：把来源目录投影进实例的 `mods/`，用状态文件保证幂等，只清理自己创建且未被改动的文件。
+
+```java
+List<ModCatalog.Source> sources = ModCatalog.sources(
+        instance,
+        List.of(Path.of("D:/shared-mods")),
+        ModCatalog.Mode.LINK);
+
+ModCatalog.Report report = ModCatalog.sync(instance, sources, false, true);
+System.out.println(report.describe());
+boolean ok = report.ok();
+long linked = report.count(ModCatalog.Action.LINKED);
+```
+
+| API | 说明 |
+| --- | --- |
+| `static List<Source> sources(Path, List<Path>, Mode)` | 读 `mods.json` + 命令行目录，去重后按 priority 降序 |
+| `static Report sync(Path, List<Source>, boolean dryRun, boolean prune)` | 执行投影；`dryRun` 只报告 |
+| `static Path stateFile(Path)` / `static Path configFile(Path)` | `.mclhr/materialized.json` / `.mclhr/mods.json` |
+| `static String sha256(Path)` | 单个文件哈希 |
+
+`Action` 枚举是报告的核心：`LINKED`、`COPIED`、`SYMLINKED`、`EXISTING`、`DUPLICATE_ID`、`NAME_COLLISION`、`STALE`、`REPLACED`、`SKIPPED`。`Report.ok()` 仅在存在 `NAME_COLLISION` 或 `SKIPPED` 时为假。
+
+投影规则值得逐条对照，因为它们决定了「为什么某个 mod 没出现」：来源只取目录第一层的 `*.jar`（`*.disabled.jar` 不算），同名文件由高优先级来源先占并产生 `NAME_COLLISION`；`modId` 重复时保留第一个、记一条 `DUPLICATE_ID`，**不报错**；目标内容与来源一致时是 `EXISTING`（不重写）；目标已存在但内容不同、且不是 mclhr 创建的文件时只告警、不覆盖；`prune` 只删除状态文件里记录、且哈希仍等于记录值的目标，被用户改过的文件会保留并告警；`dryRun` 完全不落盘。
+
+`ModScanner` 与 `ModInfo` 只读解析元数据（`fabric.mod.json`、`mods.toml`、`neoforge.mods.toml`、JarJar / JiJ），不加载类、不改 jar：
+
+```java
+List<ModInfo> mods = ModScanner.scan(instance.resolve("mods"));
+for (ModInfo mod : mods) {
+    System.out.println(mod.kind() + " " + mod.id() + " " + mod.version());
+}
+```
+
+制品级预检用 `IntegrityChecker`：
+
+```java
+IntegrityReport report = IntegrityChecker.check(new CheckRequest(
+        plan.classpath(),
+        plan.modulePath(),
+        plan.natives().stream().map(NativeExtraction::jar).toList(),
+        plan.mainClass(),
+        List.of(),
+        false));
+
+if (!report.ok()) {
+    for (IntegrityReport.Issue issue : report.errors()) {
+        System.out.println(issue.kind() + ": " + issue.message());
+    }
+}
+```
+
+`Issue.kind()` 的取值：`missing-jar`、`corrupt-jar`、`corrupt-entry`、`duplicate-class`、`missing-module-path`、`corrupt-module-path`、`main-class`、`declared-class`、`service-impl`（WARN）、`service-read`（WARN），以及 native 的 `missing-native` / `corrupt-native`。它只回答「输入是否完整、可读、不重复」，不做依赖求解、side 过滤、能力判定或 mod id 判重。
+
+排除规则是这套检查「不误报」的前提：类重复只在 classpath 内部比较，module path 只建索引、不参与比较；平台分类 jar（文件名含 `-linux-`、`-windows-`、`-aarch_64` 等）、`META-INF/versions/**`、`module-info.class` 与 natives 一律排除；`META-INF/services/*` 里的实现类缺失只记 WARN，因为很多加载器把 CLI 专用 provider 放在未安装的依赖里。`IntegrityReport` 提供 `issues()`、`jars()`、`classes()`、`duplicates()`、`ok()`、`errors()`、`warnings()` 与 `describe()`，宿主可以直接把 `describe()` 打进日志。
+
+## 八、Agent 计划
+
+Agent 的输入是一份 JSON：`classpath`、`properties`、`opens`、`exports`，外加驱动所需的上下文（实例根、版本、side、主类、额外 mod 目录）。
+
+```java
+AgentPlan agentPlan = AgentPlan.from(plan.jvmArgs(), plan.classpath(), true)
+        .withContext(instance, "26.3-fabric", "server",
+                plan.mainClass(), List.of(Path.of("D:/shared-mods")));
+agentPlan.write(Path.of("plan.json"));
+```
+
+| 方法 | 说明 |
+| --- | --- |
+| `static AgentPlan from(List<String>, List<Path>, boolean)` | 从 JVM 参数提取属性、opens/exports、classpath |
+| `AgentPlan withContext(...)` | 补充驱动需要的上下文，返回新实例 |
+| `static AgentPlan parse(String)` / `static AgentPlan read(Path)` | 反序列化 |
+| `void write(Path)` / `String toJson()` | 序列化 |
+
+`MclhrAgent.premain(String, Instrumentation)` 应用计划：`System.setProperty`、`appendToSystemClassLoaderSearch`、`redefineModule`（opens/exports），并从 `-Dmclhr.drivers` 或内嵌资源加载驱动派发 `ApplyJvm`。它只做「把启动器算好的结果塞进 JVM」，不做类变换；需要字节码改写时由上层 agent 串联。
+
+## 九、日志
+
+`MclhrLog` 是日志工厂，`MclhrLogger` 是 SLF4J 风格的日志器，`LogSink` 是宿主接管输出的唯一接口。
+
+```java
+MclhrLog.setSink((name, level, message, error) ->
+        myLogger.log(level.name(), "[" + name + "] " + message, error));
+
+MclhrLogger log = MclhrLog.get("my-driver");
+log.infof("扫描 {} 个 jar", count);
+MclhrLog.setLevel(LogLevel.DEBUG);
+```
+
+解析顺序：宿主 `setSink`（传 `null` 恢复自动解析）→ classpath 上有 SLF4J 时反射桥接 → 内置 stderr。级别由 `-Dmclhr.log.level=TRACE|DEBUG|INFO|WARN|ERROR|OFF` 控制，默认 `INFO`。
+
+```mermaid
+flowchart LR
+    L["MclhrLog.get(name)"] --> S{"宿主调用过 setSink"}
+    S -->|"是"| H["宿主 LogSink"]
+    S -->|"否"| J{"classpath 有 SLF4J"}
+    J -->|"是"| F["Slf4jSink：反射桥接"]
+    J -->|"否"| E["StderrSink"]
+```
+
+所有日志方法都不抛异常：日志失败不能影响扫描 / 加载流程。`format` 使用 `{}` 占位符，参数不足时保留占位符而不是吞掉。
+
+## 十、异常与错误文本
+
+| 异常 | 由谁抛出 | 典型触发 |
+| --- | --- | --- |
+| `MclhrException` | 库解析、清单、Agent 计划 | 找不到库、SHA-1 不匹配、清单格式错误 |
+| `McException` | `ext.minecraft` | 缺版本 JSON、缺 args 文件、缺服务端 jar、驱动失败 |
+| `DriverException` | 驱动加载 / 挂载 / 派发 | ServiceLoader 失败、`apiVersion` 不匹配、id 重复、处理器抛错 |
+
+关键原文（可用于断言与日志匹配）：
+
+- 缺失：`找不到库 <坐标>（文件名 <文件名>，stores=[...]）`
+- 校验：`SHA-1 不匹配: <路径>（期望 <a>，实际 <b>）`
+- 坐标：`坐标格式应为 group:artifact:version[:classifier]: <输入>`
+- 清单：`清单根节点必须是对象` / `清单需要 modules 或 libraries 数组`
+- 驱动版本：`驱动 <id> 需要 API <n>，当前 core 是 <m>`
+- 驱动重复：`重复的驱动 id: <id>（<jar>）`
+
+## 十一、API 与 ABI 的边界
+
+源码级 API 回答「怎么调用」，二进制 ABI 回答「已经编译好的驱动还能不能在新 core 上跑」。判断标准不同：
+
+| 维度 | API（本页） | ABI（[ABI](abi) 页） |
+| --- | --- | --- |
+| 关注点 | 方法签名、调用顺序、返回形态 | 类名、方法描述符、加载器、ServiceLoader、`apiVersion` |
+| 破坏方式 | 源码编译失败 | 已编译 jar 在运行期 `NoSuchMethodError` / `ClassNotFoundException` / 被拒绝加载 |
+| 谁最需要 | 集成方、工具作者 | 驱动作者、内嵌 core 的宿主 |
+
+集成方如果只依赖 `Mclhr`、`LaunchPlanner`、`LaunchPlan` 这些稳定门面，可以只读本页。要自己发布驱动、或把 mclhr 打进别的 agent / 启动器时，必须连带读 ABI 页——尤其是「不要打包 `mclhr-ld-spi`」与「`apiVersion` 必须等于 `Ld.API_VERSION`」两条，它们在运行期会直接拒绝加载。

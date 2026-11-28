@@ -1,19 +1,26 @@
 ---
-title: mclhr 中文文档
-description: 用户、整合包作者与开发者文档入口。
+title: mclhr 文档
+description: mclhr 的架构、功能、API、ABI、库引入方式与示例。
 ---
 
-# mclhr 中文文档
+mclhr 是一个 Java 库 / Agent，用于库解析、启动计划组装和加载器驱动运行时。它不是面向普通用户的启动器。
 
 ```mermaid
 flowchart LR
-    C["CLI / Agent"] --> P["启动计划"]
-    P --> D["loader-driver"]
-    D --> L["Fabric / Forge / NeoForge"]
-    P --> S["store / 库解析"]
-    S --> L
+    L["宿主 / 启动器"] --> C["mclhr core"]
+    C --> S["store / 库解析"]
+    C --> D["ld-spi 总线"]
+    D --> F["Fabric driver"]
+    D --> G["Forge driver"]
+    D --> N["NeoForge driver"]
+    C --> A["Agent / CLI"]
 ```
 
-- [用户 / 服务器管理员](/zh/users/mclhr)
-- [整合包作者指南](/zh/pack-authors/mclhr)
-- [开发者文档](/zh/developers/mclhr)
+## 章节
+
+- [架构介绍](architecture)
+- [功能介绍](features)
+- [API](api)
+- [ABI](abi)
+- [库引入方式](integration)
+- [实例](examples)

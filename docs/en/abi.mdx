@@ -1,0 +1,367 @@
+---
+title: mclhr ABI
+description: The binary contract of mclhr: the ld-spi package surface, Driver and bus signatures, driver jar layout, class loading and ServiceLoader, apiVersion, shading constraints and hash verification.
+audience: developers
+package: mclhr
+version: 2.2.0
+toc: true
+---
+
+This page covers the **binary contract**: whether an already-compiled driver jar can be loaded, mounted and dispatched by a new core, and whether a host that embeds mclhr can upgrade without recompiling. It does not repeat the calling examples on the [API](api) page; it only cares about the things actually checked at runtime: class names, method descriptors, class loaders, registration files and version numbers.
+
+mclhr has exactly two ABI consumers: **driver jars** (precompiled, loaded by the core through an isolated class loader) and **hosts that link `mclhr-ld-spi` directly** (embedding mclhr into their own agent or launcher). If you only call `Mclhr` or `LaunchPlanner`, the API page is enough.
+
+## 1. API versus ABI
+
+| Dimension | API | ABI |
+| --- | --- | --- |
+| Question answered | How to write the call | Whether a compiled jar still runs |
+| When it is checked | Compile time | Runtime: class loading, linking, reflection, ServiceLoader |
+| How it breaks | Source compile failure, IDE errors | `NoSuchMethodError`, `ClassNotFoundException`, `ServiceConfigurationError`, explicit rejection |
+| Stability promise | The method exists and behaves as documented | Descriptors, class names, loader delegation, registration files and `apiVersion` stay put |
+
+They are not the same thing. Adding a **default** method to an interface is source-compatible and binary-compatible. Adding an **abstract** method to `Driver` breaks both. Reordering `record` components may still compile from source (positional constructor) while binary callers silently bind the wrong values. The rules are spelled out later on this page.
+
+**The only compatibility check enforced at runtime is exact integer equality of `apiVersion`.** Before mounting, the core compares `descriptor.apiVersion()` with `Ld.API_VERSION` and rejects the whole driver on a mismatch. Beyond that, mclhr performs no per-method validation; the remaining compatibility is guaranteed by the version rules below and by review. That is a convention, not a runtime proof.
+
+## 2. Artifacts and package surface
+
+The physical boundary of the ABI is two jars:
+
+```text
+mclhr-ld-spi-2.2.0.jar    contract: Driver / bus / DTOs / logging (zero dependencies, JDK 17)
+mclhr-2.2.0.jar           core: embeds the whole ld-spi class set plus three drivers
+```
+
+The core `jar` task unpacks ld-spi at the root (so `com/hibernet/mclhr/ld/**` sits directly in the core jar) and places drivers under `mclhr/drivers/`. Integrators therefore get both contract and implementation from a single jar, while driver authors must depend on ld-spi at **compile time only** and never package it.
+
+The public ld-spi package surface, meaning every type a driver can link against:
+
+| Package | Types | Role |
+| --- | --- | --- |
+| `com.hibernet.mclhr.ld` | `Driver`, `DriverDescriptor`, `DriverException`, `Ld` | Driver contract and version constants |
+| `com.hibernet.mclhr.ld.bus` | `MclhrBus`, `Operation`, `OperationHandler`, `ComposeLaunch`, `ApplyJvm` | Typed operation bus |
+| `com.hibernet.mclhr.ld.data` | `ArtifactRef`, `DriverContext`, `LaunchInput`, `LaunchDraft`, `JvmInput`, `JvmDraft`, `ModuleAccess`, `Side` | Input and draft DTOs |
+| `com.hibernet.mclhr.ld.log` | `MclhrLog`, `MclhrLogger`, `LogSink`, `LogLevel` | Logging API |
+
+`SimpleLogger`, `Slf4jSink` and `StderrSink` are package-private implementations and not part of the ABI. Drivers obtain a `MclhrLogger` through `MclhrLog.get(...)` and cannot construct a logger implementation.
+
+Neither jar currently has a `module-info.class` or an `Automatic-Module-Name` manifest entry: drivers are handed to a `URLClassLoader` as URLs and never live on the module path. The bytecode target is Java 17 (class file 61), so a driver compiled for a later release cannot load on 17.
+
+## 3. Binary signatures of `Driver` and `DriverDescriptor`
+
+The interface has two methods, and their descriptors are hard contract:
+
+| Member | Java signature | JVM descriptor |
+| --- | --- | --- |
+| `Driver.descriptor` | `DriverDescriptor descriptor()` | `()Lcom/hibernet/mclhr/ld/DriverDescriptor;` |
+| `Driver.mount` | `void mount(MclhrBus bus) throws DriverException` | `(Lcom/hibernet/mclhr/ld/bus/MclhrBus;)V` |
+| `DriverDescriptor.of` | `static DriverDescriptor of(String, String, String, int, String)` | `(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;ILjava/lang/String;)Lcom/hibernet/mclhr/ld/DriverDescriptor;` |
+| `DriverDescriptor.id` | `String id()` | `()Ljava/lang/String;` |
+| `DriverDescriptor.apiVersion` | `int apiVersion()` | `()I` |
+| `DriverDescriptor.priority` | `int priority()` | `()I` |
+| `Ld.API_VERSION` | `static final int API_VERSION = 1` | field `API_VERSION:I` |
+
+`DriverDescriptor` is a record whose six components are, in order, `id`, `name`, `version`, `apiVersion`, `priority` and `description`. The **order and types of the record components are the constructor descriptor**:
+
+```text
+(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;ILjava/lang/String;)V
+```
+
+The compact constructor validates `id`: `null` throws `NullPointerException` and a blank string throws `IllegalArgumentException`. `priority` only orders execution within one operation (lower runs first, equal values fall back to lexicographic id) and says nothing about importance; `apiVersion` must equal `Ld.API_VERSION`.
+
+The bus descriptors are fixed as well. Generics are erased, so only raw types appear:
+
+| Member | Descriptor |
+| --- | --- |
+| `MclhrBus.subscribe` | `(Ljava/lang/Class;ILcom/hibernet/mclhr/ld/bus/OperationHandler;)V` |
+| `MclhrBus.dispatch` | `(Lcom/hibernet/mclhr/ld/bus/Operation;Lcom/hibernet/mclhr/ld/data/DriverContext;)Ljava/lang/Object;` |
+| `MclhrBus.handles` | `(Ljava/lang/Class;)Z` |
+| `Operation.id` | `()Ljava/lang/String;` |
+| `Operation.newResult` | `()Ljava/lang/Object;` |
+| `OperationHandler.handle` | `(Lcom/hibernet/mclhr/ld/data/DriverContext;Ljava/lang/Object;)V` |
+| `DriverContext.<init>` | `(Lcom/hibernet/mclhr/ld/data/LaunchInput;Lcom/hibernet/mclhr/ld/log/MclhrLogger;)V` and the JvmInput overload |
+| `ComposeLaunch.INSTANCE` | field `INSTANCE:Lcom/hibernet/mclhr/ld/bus/ComposeLaunch;` |
+| `ApplyJvm.INSTANCE` | field `INSTANCE:Lcom/hibernet/mclhr/ld/bus/ApplyJvm;` |
+
+`ComposeLaunch` and `ApplyJvm` are both `final`, have private constructors and expose a singleton constant. Drivers reference `ComposeLaunch.INSTANCE` or `ApplyJvm.INSTANCE`, or subscribe with `ComposeLaunch.class`; they cannot subclass or instantiate them.
+
+```mermaid
+classDiagram
+    class Driver {
+        <<interface>>
+        +descriptor() DriverDescriptor
+        +mount(bus MclhrBus) void
+    }
+    class DriverDescriptor {
+        <<record>>
+        +String id
+        +String name
+        +String version
+        +int apiVersion
+        +int priority
+        +String description
+        +of(id, name, version, priority, description) DriverDescriptor
+    }
+    class MclhrBus {
+        <<interface>>
+        +subscribe(type, priority, handler) void
+        +dispatch(operation, context) Object
+        +handles(type) boolean
+    }
+    class Operation {
+        <<interface>>
+        +id() String
+        +newResult() Object
+    }
+    class OperationHandler {
+        <<interface>>
+        +handle(context, result) void
+    }
+    class ComposeLaunch
+    class ApplyJvm
+    class Ld {
+        +int API_VERSION
+        +String VERSION
+    }
+    Driver --> DriverDescriptor
+    Driver --> MclhrBus
+    MclhrBus ..> Operation
+    MclhrBus ..> OperationHandler
+    ComposeLaunch ..|> Operation
+    ApplyJvm ..|> Operation
+    DriverDescriptor ..> Ld
+```
+
+The key data records are encoded in component order too: `ArtifactRef` is `(String group, String artifact, String version, String classifier, String relativePath, boolean optional)` with a five-string-plus-boolean constructor descriptor; `ModuleAccess` is `(String source, String packageName, List<String> targets)`; `Side` is an enum with only `CLIENT` and `SERVER`, whose constant order participates in serialization and `ordinal()`, so it must not be reordered.
+
+There is also a behavioural contract for drafts and inputs: the getters of `LaunchDraft`, `JvmDraft`, `LaunchInput` and `JvmInput` return immutable copies (`List.copyOf` / `Map.copyOf`), and their constructors copy the collections they receive. Calling `add` on `artifacts()` throws `UnsupportedOperationException`; contribute through setters such as `artifact(...)` and `property(...)`. Turning those getters into mutable views would be a behavioural break even though descriptors stay the same.
+
+## 4. Class loading contract
+
+`DriverRegistry` creates one `DriverClassLoader` (`URLClassLoader` subclass) per driver jar. Its parent is **the class loader that loaded the `Driver` interface**. Delegation is whitelist-parent-first, child-first for everything else:
+
+| Prefix | Delegation | Reason |
+| --- | --- | --- |
+| `com.hibernet.mclhr.ld.` | Parent first | Contract classes must be the same class objects as the core's, or type identity breaks |
+| `java.`, `javax.`, `jdk.`, `sun.`, `com.sun.`, `org.w3c.`, `org.xml.`, `org.ietf.` | Parent first | JDK and platform classes must not be duplicated by drivers |
+| Every other class name | Look in the driver jar first, then fall back to the parent | Drivers may bundle ASM, Gson and similar without polluting each other |
+
+```mermaid
+flowchart TB
+    A["loadClass(name)"] --> B{"Prefix on the parent-first whitelist"}
+    B -->|"yes"| C["Parent loadClass"]
+    B -->|"no"| D["findClass in the driver jar"]
+    D --> E{"Found"}
+    E -->|"yes"| F["Return the class from the driver jar"]
+    E -->|"no"| C
+    C --> G["Return a parent-visible class, or throw ClassNotFoundException"]
+```
+
+Two consequences follow:
+
+1. **Drivers may bundle their own dependencies**, such as ASM or Gson. Each driver has its own loader, static state is not shared, and two drivers carrying different versions of the same library cannot clobber each other.
+2. **Drivers must not package `mclhr-ld-spi` into their jar.** Even if they do, `com.hibernet.mclhr.ld.` is parent-first, so the parent's copy is what actually loads; the bundled copy never takes effect, only adds weight, and creates duplicate classes if it lands on the same classpath.
+
+One mechanism-versus-contract distinction matters here: for names outside the whitelist, a failed child lookup **falls back to the parent**. So when the parent really does hold the core, a driver can link to core internals such as `com.hibernet.mclhr.Mclhr` at runtime. That is an implementation fallback, **not contract**: a driver jar's only compile-time dependency is `mclhr-ld-spi`, and linking core internals will break as soon as the core is embedded elsewhere, is absent from the parent loader, or is refactored. Review should treat such a dependency as a defect.
+
+## 5. Registration, discovery and load failures
+
+Drivers register through the standard ServiceLoader, at a fixed path:
+
+```text
+META-INF/services/com.hibernet.mclhr.ld.Driver
+```
+
+The file contains the implementation's fully qualified name, one per line; blank lines and `#` comments are ignored by Java's ServiceLoader. The implementation must be `public` and have a no-argument constructor (writing an explicit `public` no-arg constructor is the safest choice).
+
+Discovery order depends on the host:
+
+| Host | Order |
+| --- | --- |
+| `mc` subcommands | Explicit `--drivers` directories (repeatable; once given, the instance directory is not consulted); otherwise `<instance>/.mclhr/drivers`; if neither exists, drivers embedded in the core; `--no-drivers` uses the built-in fallback |
+| Agent | `-Dmclhr.drivers` (directories separated by `File.pathSeparator`), then embedded drivers; `-Dmclhr.noDrivers=true` disables drivers |
+
+Directory scanning is **non-recursive**: only regular files directly in the directory whose names end in `.jar` (case-insensitive) are taken, loaded one by one in file-name order. A driver jar therefore cannot live in a subdirectory or use a `.zip` suffix. Two versions of the same driver left in one directory (a stale build) are loaded twice, and the second one triggers `duplicate driver id`, failing the whole registry; ship a clean driver directory.
+
+Each jar goes through: compute `size` and `sha256`, build a `DriverClassLoader`, instantiate through `ServiceLoader`, call `descriptor()`, check `apiVersion`, register the id, then call `mount(new DriverBusView(bus, id))`. Any step that fails throws `DriverException` and aborts the whole load; bad jars are never skipped silently.
+
+```mermaid
+sequenceDiagram
+    participant Host as Host
+    participant Registry as DriverRegistry
+    participant Loader as DriverClassLoader
+    participant Driver as Driver implementation
+    participant Bus as DefaultMclhrBus
+    Host->>Registry: load(directories)
+    Registry->>Registry: list top-level *.jar and sort by name
+    Registry->>Loader: new DriverClassLoader(jar, parent)
+    Registry->>Loader: ServiceLoader.load(Driver.class, loader)
+    Loader-->>Registry: Driver instance
+    Registry->>Driver: descriptor()
+    Registry->>Registry: apiVersion must equal Ld.API_VERSION
+    Registry->>Registry: id must be unique within this registry
+    Registry->>Driver: mount(DriverBusView)
+    Driver->>Bus: subscribe(ComposeLaunch.class, 100, handler)
+    Registry-->>Host: DriverInfo list
+```
+
+Failure texts are part of the ABI, because hosts and tests assert on them. They are translated below; the runtime emits Chinese, and ASCII fragments such as the service path, `API` and id values remain matchable as-is:
+
+| Scenario | Text |
+| --- | --- |
+| Missing service file | `jar has no META-INF/services/com.hibernet.mclhr.ld.Driver: <jar>` |
+| Version mismatch | `driver <id> requires API <n>, current core is <m>` |
+| Duplicate id | `duplicate driver id: <id> (<jar>)` |
+| Mount threw | `driver <id> mount failed: <message>` |
+| Mount threw unchecked | `driver <id> threw while mounting: <exception>` |
+| Handler failed | `driver '<id>' failed in operation '<operationId>': <message>` |
+| ServiceLoader failed | `driver load failed: <jar> (<message>)` |
+| Unreadable directory | `failed to read driver directory: <dir>` |
+
+Embedded drivers take another path: `mclhr/drivers/index.txt` inside the core jar lists jar names (one per line, skipping blank lines and lines starting with `#`), and `bundledDirectory()` extracts `mclhr/drivers/<name>` into a temporary directory before loading it as an ordinary directory. If `index.txt` exists but a listed resource is missing, the error is `embedded driver missing: <resource>`.
+
+## 6. Driver jar layout and shading constraints
+
+A compliant driver jar contains at least two entries, usually three:
+
+```text
+mclhr-driver-example-2.2.0.jar
+├─ META-INF/MANIFEST.MF
+├─ META-INF/services/com.hibernet.mclhr.ld.Driver
+│    └─ com.example.mclhr.driver.example.ExampleDriver
+├─ com/example/mclhr/driver/example/ExampleDriver.class
+└─ (optional) third-party dependencies bundled by the driver, isolated child-first
+```
+
+The constraints, one by one:
+
+1. **Depend on `mclhr-ld-spi` with `compileOnly` only**; never package it. Follow `drivers/*/build.gradle.kts`: `compileOnly(project(":ld-spi"))`.
+2. **Do not shadow `com.hibernet.mclhr.ld.*`**: do not copy those classes into the driver, and do not relocate them to another package either; relocation breaks the type identity of `Driver` and every ServiceLoader lookup.
+3. **Keep the implementation class inside the driver jar.** Do not place it on the host classpath and call that an embedded driver: the same class loaded through different paths ends up as two `Driver` instances or a `ClassCastException`.
+4. **Relocating third-party dependencies is allowed**, but the result must be self-contained. Do not rely on the host happening to provide a specific version of a library; outside the whitelist there is no parent-first guarantee.
+5. **Do not strip the service file** or replace it with a `module-info` `provides` clause; the current load path only reads `META-INF/services`.
+6. **Keep jar names stable and sortable**: load order is file-name order, while `priority` is what orders execution. A version suffix such as `-2.2.0` makes hash manifests and manual review easier.
+7. **Target bytecode 17.** If a driver contains a class file from release 18 or later, `UnsupportedClassVersionError` happens during instantiation and is wrapped as `driver load failed`.
+
+## 7. Versioning and compatibility rules
+
+mclhr has two version numbers with different meanings:
+
+| Constant | Value | Role |
+| --- | --- | --- |
+| `Ld.VERSION` | `2.2.0` | Artifact version (matches the Gradle `version`) |
+| `Ld.API_VERSION` | `1` | Contract version, compared at runtime |
+
+`DriverDescriptor.apiVersion` must equal `Ld.API_VERSION`. The comparison is **exact equality** with no backward-compatibility window: a driver declaring 1 is rejected by a core at 2, and vice versa. Any ld-spi change that breaks drivers must therefore increment `Ld.API_VERSION` and force every driver to recompile and rewrite `descriptor()`.
+
+Changes allowed and disallowed within one `API_VERSION`:
+
+| Change | Binary compatible | Rule |
+| --- | --- | --- |
+| Add an operation type (new `Operation` subclass) and its DTOs | Yes | Old drivers simply do not subscribe; this is additive |
+| Add an interface method with a `default` implementation | Yes | Old implementors still load |
+| Add a new `record` type or a new static factory | Yes | Existing descriptors are untouched |
+| Add an abstract method to `Driver` | No | Every driver implements it at compile time; bump `API_VERSION` |
+| Add an abstract method to `MclhrBus` | No | Any embedder implementing its own bus breaks |
+| Change or remove an existing public method, type or field | No | The descriptor changes, producing `NoSuchMethodError` |
+| Reorder, retype or resize `record` components | No | Constructor and accessor descriptors change together |
+| Reorder `enum` constants | No | `ordinal()` and serialization semantics change |
+| Make a `final` class non-final (or the reverse) | Careful | Removing `final` is binary compatible; adding it is not |
+| Raise the bytecode target | No | Older JVMs reject the class outright |
+| Change `apiVersion` checking or error texts | Behavioural | Not a binary break, but it breaks tests that assert on text |
+
+How to move the version number:
+
+| Version slot | Trigger | `API_VERSION` |
+| --- | --- | --- |
+| patch (`2.2.x`) | Docs, log text, internals, bug fixes; no public surface change | Unchanged |
+| minor (`2.x.0`) | Additions only: new operations, DTOs, utility types | Unchanged |
+| major (`x.0.0`) | Removed, renamed or resigned APIs, changed record components, breaking semantics | Increment |
+
+Cross-version combinations reduce to three outcomes: if the driver's `apiVersion` differs from the core's `API_VERSION`, the driver is rejected; if they match and the driver only uses APIs that still exist, it loads; if they match but the driver depends on a removed or resigned member, linking fails. mclhr provides no multi-version shim and never attempts a best-effort load.
+
+## 8. Driver hash verification
+
+Drivers have no signature mechanism today, only a SHA-256 manifest: `mc drivers --write-hashes <file>` writes it, `--verify <file>` checks it. The format matches `sha256sum`, two spaces apart:
+
+```text
+<64 lowercase hex chars>  <jar file name>
+```
+
+Verification works against the **loaded registry** and prints one line per entry:
+
+| Output | Meaning | Counts as failure |
+| --- | --- | --- |
+| `[OK] <jar>` | Hash matches | No |
+| `[MISMATCH] <jar>` | Hash differs; expected and actual values follow | Yes |
+| `[MISSING] <name>` | In the manifest, not loaded this time | Yes |
+| `[EXTRA] <jar>` | Loaded this time, absent from the manifest | No |
+
+Any failure sets exit code 1 and prints `driver verification failed: <n> item(s)`; full success prints `driver verification passed: <n> driver(s)`. The check answers only whether this jar is the one in the manifest; it does not prove publisher identity. Key signatures are not implemented, so do not treat the SHA-256 manifest as supply-chain security.
+
+```mermaid
+sequenceDiagram
+    participant CI as Build machine
+    participant CLI as mc drivers
+    participant Registry as DriverRegistry
+    participant File as Hash manifest
+    CI->>CLI: --write-hashes drivers.sha256
+    CLI->>Registry: load and read DriverInfo.sha256
+    Registry-->>CLI: jar name and hash for every driver
+    CLI->>File: write hash, two spaces, jar name
+    CI->>CLI: --verify drivers.sha256
+    CLI->>Registry: reload and compare entry by entry
+    Registry-->>CLI: OK / MISMATCH / MISSING / EXTRA
+    CLI-->>CI: exit 0 when all pass, otherwise 1
+```
+
+## 9. Core manifest and agent ABI
+
+`mclhr-2.2.0.jar` is both a CLI and a Java agent, which relies on fixed manifest attributes:
+
+| Attribute | Value | Purpose |
+| --- | --- | --- |
+| `Main-Class` | `com.hibernet.mclhr.MclhrCli` | Entry point for `java -jar` |
+| `Premain-Class` | `com.hibernet.mclhr.agent.MclhrAgent` | Entry point for `-javaagent` startup |
+| `Agent-Class` | `com.hibernet.mclhr.agent.MclhrAgent` | Entry point for dynamic attach |
+| `Can-Redefine-Modules` | `true` | Allows `redefineModule` for opens and exports |
+| `Can-Retransform-Classes` | `true` | Reserved for chaining an upper-layer agent |
+| `Implementation-Title` / `Implementation-Version` | `mclhr` / `2.2.0` | Diagnostics and version checks |
+
+`MclhrAgent.premain(String, Instrumentation)` reads `-javaagent:<jar>=<plan.json>` (or `-Dmclhr.agent.plan`), applies properties, classpath and opens/exports, then dispatches `ApplyJvm` using `-Dmclhr.drivers` or embedded resources. It **performs no bytecode transformation**; an upper-layer agent that rewrites bytecode should apply the plan first in its own `premain`, then transform.
+
+The agent plan JSON is also a cross-process contract (written by the launcher process, read by the game JVM's `premain`), so its field names must not change casually:
+
+| Field | Type | Description |
+| --- | --- | --- |
+| `classpath` | string array | Jar paths to append |
+| `properties` | object | System properties to set |
+| `opens` / `exports` | object array | Each entry has `source`, `package` and `targets` |
+| `verbose` | boolean | Print each application step |
+| `instanceRoot` | string | Instance root, an input for driver matching |
+| `versionId` / `side` / `mainClass` | string | Driver matching inputs |
+| `modDirectories` | string array | Extra mod directories |
+
+`AgentPlan.parse` only requires the root to be an object; missing fields default (empty arrays, `false` or `null`) and unknown fields are ignored. `parseAccess` handles strings shaped like `java.base/java.util.jar=cpw.mods.securejarhandler,ALL-UNNAMED` and drops any entry without `=` or `/`.
+
+Hosts embedding the core should note that the core jar already contains `com.hibernet.mclhr.ld.*` and `mclhr/drivers/*`. If the host also depends on `mclhr-ld-spi`, the same class appears twice in one loader and the integrity check reports `duplicate-class`; binary resolution usually keeps whichever comes first, but that is unstable behaviour, so remove the duplicate dependency.
+
+## 10. Change checklists
+
+Driver authors, before every release:
+
+1. `descriptor().apiVersion()` equals the target core's `Ld.API_VERSION`.
+2. The jar's `META-INF/services/com.hibernet.mclhr.ld.Driver` points at an implementation class that actually exists.
+3. The jar contains no classes under `com/hibernet/mclhr/ld/` (check with `unzip -l`).
+4. The driver id matches the previous release; renaming is equivalent to a new driver and either collides with `duplicate driver id` or silently changes priority behaviour.
+5. Only public `mclhr-ld-spi` types are used; nothing links core internals.
+6. Class file versions are not above 61.
+7. The hash manifest is regenerated and committed.
+
+Core maintainers, before changing `ld-spi`:
+
+1. Does it remove, rename or resign a public member, reorder record components, or reorder enum constants?
+2. Does it add an abstract member to `Driver`, `MclhrBus`, `Operation` or `OperationHandler`?
+3. Does it change `apiVersion` checking, discovery order, the class-loading whitelist or error texts?
+4. Any "yes" means a major release plus an `API_VERSION` increment; otherwise the change must be additive only.

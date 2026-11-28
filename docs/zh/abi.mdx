@@ -1,0 +1,367 @@
+---
+title: mclhr ABI
+description: mclhr 的二进制契约：ld-spi 包面、Driver 与总线签名、驱动 jar 布局、类加载与 ServiceLoader、apiVersion、遮蔽约束与哈希校验。
+audience: developers
+package: mclhr
+version: 2.2.0
+toc: true
+---
+
+本页讲**二进制契约**：已经编译好的驱动 jar，能不能被新的 core 加载、挂载、派发；内嵌 mclhr 的宿主，能不能在不重编译的情况下升级。它不重复 [API](api) 页的调用示例，只关心「类名、方法描述符、加载器、注册文件、版本号」这些运行期真正被检查的东西。
+
+mclhr 的 ABI 消费者只有两类：**驱动 jar**（预编译，由 core 用隔离类加载器加载）和**直接链接 `mclhr-ld-spi` 的内嵌宿主**（把 mclhr 打进自己的 agent 或启动器）。普通集成方只调 `Mclhr` / `LaunchPlanner` 的话，读 API 页就够了。
+
+## 一、API 与 ABI 的分工
+
+| 维度 | API | ABI |
+| --- | --- | --- |
+| 回答的问题 | 怎么写代码调用 | 已编译的 jar 还能不能跑 |
+| 检查时机 | 编译期 | 运行期：类加载、链接、反射、ServiceLoader |
+| 破坏表现 | 源码编译失败、IDE 报警 | `NoSuchMethodError`、`ClassNotFoundException`、`ServiceConfigurationError`、被显式拒绝 |
+| 稳定性承诺 | 方法存在且行为符合文档 | 描述符、类名、加载器委派、注册文件、`apiVersion` 不变 |
+
+两者不是一回事：给接口加一个**带默认实现**的方法，源码兼容、二进制也兼容；给 `Driver` 加一个**抽象方法**，源码不兼容、二进制也不兼容；把 `record` 的组件顺序调换，源码可能还能编译（按位置构造），二进制却已经错位。本页后面给出逐条规则。
+
+**运行期唯一强制的兼容性检查是 `apiVersion` 整数相等**。core 在挂载前比较 `descriptor.apiVersion()` 与 `Ld.API_VERSION`，不等就拒绝整个驱动。除它之外，mclhr 不做逐方法校验——其余兼容性靠下面的版本规则与代码评审保证，这是约定，不是运行期证明。
+
+## 二、构件与包面
+
+ABI 的物理边界是两个 jar：
+
+```text
+mclhr-ld-spi-2.2.0.jar    契约：Driver / 总线 / DTO / 日志（零依赖，JDK 17）
+mclhr-2.2.0.jar           core：内嵌上面整个 ld-spi 的类 + 内嵌三个驱动
+```
+
+core 的 `jar` 任务把 ld-spi 解包进根（因此 `com/hibernet/mclhr/ld/**` 直接出现在 core jar 里），并把驱动放在 `mclhr/drivers/`。这意味着集成方只放一个 core jar 就能同时拿到契约与实现；而驱动作者必须**只编译期依赖** ld-spi，不能把它打进驱动 jar。
+
+ld-spi 的公开包面（驱动能链接的全部类型）：
+
+| 包 | 类型 | 角色 |
+| --- | --- | --- |
+| `com.hibernet.mclhr.ld` | `Driver`、`DriverDescriptor`、`DriverException`、`Ld` | 驱动契约与版本常量 |
+| `com.hibernet.mclhr.ld.bus` | `MclhrBus`、`Operation`、`OperationHandler`、`ComposeLaunch`、`ApplyJvm` | 类型化操作总线 |
+| `com.hibernet.mclhr.ld.data` | `ArtifactRef`、`DriverContext`、`LaunchInput`、`LaunchDraft`、`JvmInput`、`JvmDraft`、`ModuleAccess`、`Side` | 输入 / 草稿 DTO |
+| `com.hibernet.mclhr.ld.log` | `MclhrLog`、`MclhrLogger`、`LogSink`、`LogLevel` | 日志 API |
+
+`SimpleLogger`、`Slf4jSink`、`StderrSink` 是包私有实现，不属于 ABI；驱动只能通过 `MclhrLog.get(...)` 拿 `MclhrLogger`，不能 `new` 具体日志器。
+
+两个 jar 目前都**没有 `module-info.class`**，也没有 `Automatic-Module-Name` 清单项：驱动是作为 URL 直接喂给 `URLClassLoader` 的，不在模块路径上。字节码目标是 Java 17（class file 61），用更高版本编译的驱动无法在 17 上加载。
+
+## 三、`Driver` 与 `DriverDescriptor` 的二进制签名
+
+接口只有两个方法，但它们的描述符是硬契约：
+
+| 成员 | Java 签名 | JVM 描述符 |
+| --- | --- | --- |
+| `Driver.descriptor` | `DriverDescriptor descriptor()` | `()Lcom/hibernet/mclhr/ld/DriverDescriptor;` |
+| `Driver.mount` | `void mount(MclhrBus bus) throws DriverException` | `(Lcom/hibernet/mclhr/ld/bus/MclhrBus;)V` |
+| `DriverDescriptor.of` | `static DriverDescriptor of(String, String, String, int, String)` | `(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;ILjava/lang/String;)Lcom/hibernet/mclhr/ld/DriverDescriptor;` |
+| `DriverDescriptor.id` | `String id()` | `()Ljava/lang/String;` |
+| `DriverDescriptor.apiVersion` | `int apiVersion()` | `()I` |
+| `DriverDescriptor.priority` | `int priority()` | `()I` |
+| `Ld.API_VERSION` | `static final int API_VERSION = 1` | 字段 `API_VERSION:I` |
+
+`DriverDescriptor` 是记录类型，六个组件依次为 `id`、`name`、`version`、`apiVersion`、`priority`、`description`。记录组件的**顺序与类型**就是构造器描述符：
+
+```text
+(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;ILjava/lang/String;)V
+```
+
+紧凑构造器会校验 `id`：为 `null` 抛 `NullPointerException`，为空串抛 `IllegalArgumentException`。`priority` 只表达「同一操作内的执行顺序」（小的先执行，同值按 id 字典序），不表达重要性；`apiVersion` 必须等于 `Ld.API_VERSION`。
+
+总线的描述符同样固定。注意泛型会被擦除，描述符里只有原始类型：
+
+| 成员 | 描述符 |
+| --- | --- |
+| `MclhrBus.subscribe` | `(Ljava/lang/Class;ILcom/hibernet/mclhr/ld/bus/OperationHandler;)V` |
+| `MclhrBus.dispatch` | `(Lcom/hibernet/mclhr/ld/bus/Operation;Lcom/hibernet/mclhr/ld/data/DriverContext;)Ljava/lang/Object;` |
+| `MclhrBus.handles` | `(Ljava/lang/Class;)Z` |
+| `Operation.id` | `()Ljava/lang/String;` |
+| `Operation.newResult` | `()Ljava/lang/Object;` |
+| `OperationHandler.handle` | `(Lcom/hibernet/mclhr/ld/data/DriverContext;Ljava/lang/Object;)V` |
+| `DriverContext.<init>` | `(Lcom/hibernet/mclhr/ld/data/LaunchInput;Lcom/hibernet/mclhr/ld/log/MclhrLogger;)V` 与 JvmInput 重载 |
+| `ComposeLaunch.INSTANCE` | 字段 `INSTANCE:Lcom/hibernet/mclhr/ld/bus/ComposeLaunch;` |
+| `ApplyJvm.INSTANCE` | 字段 `INSTANCE:Lcom/hibernet/mclhr/ld/bus/ApplyJvm;` |
+
+`ComposeLaunch` 与 `ApplyJvm` 都是 `final` 类、私有构造器、单例常量；驱动只应引用 `ComposeLaunch.INSTANCE` / `ApplyJvm.INSTANCE` 或直接用 `ComposeLaunch.class` 订阅，不能继承，也不能自己 `new`。
+
+```mermaid
+classDiagram
+    class Driver {
+        <<interface>>
+        +descriptor() DriverDescriptor
+        +mount(bus MclhrBus) void
+    }
+    class DriverDescriptor {
+        <<record>>
+        +String id
+        +String name
+        +String version
+        +int apiVersion
+        +int priority
+        +String description
+        +of(id, name, version, priority, description) DriverDescriptor
+    }
+    class MclhrBus {
+        <<interface>>
+        +subscribe(type, priority, handler) void
+        +dispatch(operation, context) Object
+        +handles(type) boolean
+    }
+    class Operation {
+        <<interface>>
+        +id() String
+        +newResult() Object
+    }
+    class OperationHandler {
+        <<interface>>
+        +handle(context, result) void
+    }
+    class ComposeLaunch
+    class ApplyJvm
+    class Ld {
+        +int API_VERSION
+        +String VERSION
+    }
+    Driver --> DriverDescriptor
+    Driver --> MclhrBus
+    MclhrBus ..> Operation
+    MclhrBus ..> OperationHandler
+    ComposeLaunch ..|> Operation
+    ApplyJvm ..|> Operation
+    DriverDescriptor ..> Ld
+```
+
+数据侧的关键记录同样按组件顺序编码：`ArtifactRef` 是 `(String group, String artifact, String version, String classifier, String relativePath, boolean optional)`，构造器描述符为六个参数位（五个字符串 + 一个布尔）；`ModuleAccess` 是 `(String source, String packageName, List<String> targets)`；`Side` 是只有 `CLIENT`、`SERVER` 两个常量的枚举，常量序号参与序列化与 `ordinal()` 语义，不能重排。
+
+草稿与输入还有一条行为契约：`LaunchDraft`、`JvmDraft`、`LaunchInput`、`JvmInput` 的 getter 返回不可变副本（`List.copyOf` / `Map.copyOf`），构造器同样复制传入集合。驱动拿到 `artifacts()` 后 `add` 会抛 `UnsupportedOperationException`；要贡献数据只能用 `artifact(...)`、`property(...)` 这类 setter。把返回集合改成可变视图属于行为破坏，尽管描述符没变。
+
+## 四、类加载契约
+
+`DriverRegistry` 为每个驱动 jar 创建一个 `DriverClassLoader`（`URLClassLoader` 子类），父加载器是**加载 `Driver` 接口的那个类加载器**。委派规则是「白名单父优先 + 其余子优先」：
+
+| 前缀 | 委派 | 原因 |
+| --- | --- | --- |
+| `com.hibernet.mclhr.ld.` | 父优先 | 契约类必须与 core 是同一个类对象，否则类型身份不一致 |
+| `java.`、`javax.`、`jdk.`、`sun.`、`com.sun.`、`org.w3c.`、`org.xml.`、`org.ietf.` | 父优先 | JDK 与平台类不能由驱动自带副本 |
+| 其余所有类名 | 先找驱动 jar，找不到再回退父加载器 | 驱动可以自带 ASM、Gson 等依赖，互不污染 |
+
+```mermaid
+flowchart TB
+    A["loadClass(name)"] --> B{"前缀在父优先白名单"}
+    B -->|"是"| C["父加载器 loadClass"]
+    B -->|"否"| D["在驱动 jar 里 findClass"]
+    D --> E{"找到"}
+    E -->|"是"| F["返回驱动 jar 的类"]
+    E -->|"否"| C
+    C --> G["返回父加载器可见的类，或抛 ClassNotFoundException"]
+```
+
+两个直接后果：
+
+1. **驱动可以自带依赖**，例如 ASM、Gson；每个驱动一个加载器，静态状态不共享，两个驱动带不同版本的同一个库也不会互相顶掉。
+2. **驱动不能把 `mclhr-ld-spi` 打进自己的 jar**。即使打了，`com.hibernet.mclhr.ld.` 是父优先，实际加载的仍是父加载器的副本；驱动内的副本永远不生效，只会增大体积、并在被打进同一个 classpath 时造成重复类。
+
+需要说清一个机制与契约的差别：对白名单之外的类名，找不到时会**回退到父加载器**。所以当父加载器里确实有 core 时，驱动在运行期可以链接到 `com.hibernet.mclhr.Mclhr` 这类 core 内部类。这是实现的回退路径，**不是契约**：驱动 jar 的编译期依赖只有 `mclhr-ld-spi`，链接 core 内部类会在「core 内嵌到别的宿主」「core 不在父加载器」「core 内部重构」时立刻断裂。评审时应把这种依赖当作缺陷。
+
+## 五、注册、发现与加载失败
+
+驱动通过标准 ServiceLoader 注册，文件路径固定：
+
+```text
+META-INF/services/com.hibernet.mclhr.ld.Driver
+```
+
+文件内容是**实现类的全限定名**，一行一个；空行与 `#` 注释行会被 Java 的 ServiceLoader 忽略。实现类必须是 `public` 且有无参构造器（显式写一个 `public` 无参构造器最稳）。
+
+发现顺序按宿主而定：
+
+| 宿主 | 顺序 |
+| --- | --- |
+| `mc` 子命令 | 显式 `--drivers` 目录（可重复；一旦给出就不再查实例目录）；否则 `<instance>/.mclhr/drivers`；都没有则用 core 内嵌驱动；`--no-drivers` 走内置 fallback |
+| Agent | `-Dmclhr.drivers`（按 `File.pathSeparator` 分隔的目录列表）→ core 内嵌驱动；`-Dmclhr.noDrivers=true` 关闭 |
+
+目录扫描是**非递归**的：只取目录第一层的普通文件、文件名以 `.jar` 结尾（大小写不敏感），按文件名排序后逐个加载。因此驱动 jar 不能放在子目录里，也不能用 `.zip` 后缀。同一个目录里放两个版本的同一个驱动（旧构建没清理）会连续加载两次，第二次触发 `重复的驱动 id`，整个注册表加载失败——发布前应保证驱动目录是干净构建的产物。
+
+每个 jar 依次经历：计算 `size` 与 `sha256` → 建 `DriverClassLoader` → `ServiceLoader` 实例化 → `descriptor()` → 校验 `apiVersion` → 登记 id → `mount(new DriverBusView(bus, id))`。任一环节失败都会抛 `DriverException`，整次加载中止（不会静默跳过坏 jar）。
+
+```mermaid
+sequenceDiagram
+    participant Host as 宿主
+    participant Registry as DriverRegistry
+    participant Loader as DriverClassLoader
+    participant Driver as 驱动实现
+    participant Bus as DefaultMclhrBus
+    Host->>Registry: load(directories)
+    Registry->>Registry: 列出第一层 *.jar 并按名排序
+    Registry->>Loader: new DriverClassLoader(jar, parent)
+    Registry->>Loader: ServiceLoader.load(Driver.class, loader)
+    Loader-->>Registry: Driver 实例
+    Registry->>Driver: descriptor()
+    Registry->>Registry: apiVersion 必须等于 Ld.API_VERSION
+    Registry->>Registry: id 在本次注册表内唯一
+    Registry->>Driver: mount(DriverBusView)
+    Driver->>Bus: subscribe(ComposeLaunch.class, 100, handler)
+    Registry-->>Host: DriverInfo 列表
+```
+
+失败文本是 ABI 的一部分（宿主与测试经常按它断言）：
+
+| 场景 | 文本（原文） |
+| --- | --- |
+| 缺注册文件 | `jar 中没有 META-INF/services/com.hibernet.mclhr.ld.Driver: <jar>` |
+| 版本不匹配 | `驱动 <id> 需要 API <n>，当前 core 是 <m>` |
+| id 重复 | `重复的驱动 id: <id>（<jar>）` |
+| 挂载抛异常 | `驱动 <id> 挂载失败: <message>` |
+| 挂载抛未检查异常 | `驱动 <id> 挂载时抛出异常: <exception>` |
+| 处理器失败 | `驱动 '<id>' 在操作 '<operationId>' 失败: <message>` |
+| ServiceLoader 失败 | `驱动加载失败: <jar>（<message>）` |
+| 目录不可读 | `读取驱动目录失败: <dir>` |
+
+内置驱动走另一条路径：core jar 里 `mclhr/drivers/index.txt` 列出 jar 名（一行一个，空行与 `#` 开头行跳过），`bundledDirectory()` 把 `mclhr/drivers/<name>` 释放到临时目录后按普通目录加载；`index.txt` 存在但资源缺失时报 `内嵌驱动缺失: <resource>`。
+
+## 六、驱动 jar 布局与遮蔽约束
+
+一个合规的驱动 jar 至少包含两项，通常三项：
+
+```text
+mclhr-driver-example-2.2.0.jar
+├─ META-INF/MANIFEST.MF
+├─ META-INF/services/com.hibernet.mclhr.ld.Driver
+│    └─ com.example.mclhr.driver.example.ExampleDriver
+├─ com/example/mclhr/driver/example/ExampleDriver.class
+└─ （可选）驱动自带的第三方依赖，child-first 隔离
+```
+
+约束逐条：
+
+1. **只 `compileOnly` 依赖 `mclhr-ld-spi`**，绝不把它打进 jar。参考 `drivers/*/build.gradle.kts` 的写法：`compileOnly(project(":ld-spi"))`。
+2. **不遮蔽 `com.hibernet.mclhr.ld.*`**：不要把这些类复制进驱动，也不要把它们重定位（relocate）到别的包名——重定位后 `Driver` 的类型身份与 ServiceLoader 查找全部断裂。
+3. **驱动实现类留在驱动 jar 内**，不要放到宿主 classpath 上再声称是「内嵌驱动」：父加载器里的同名类会被父优先或 child-first 规则按不同路径解析，最终出现两个 `Driver` 实例或 `ClassCastException`。
+4. **可以重定位第三方依赖**，但重定位后必须自包含；不要依赖宿主恰好提供某个第三方库的某个版本——白名单之外没有父优先保证。
+5. **不要移除 service 文件**，也不要改成 `module-info` 的 `provides` 形式；当前加载路径只认 `META-INF/services`。
+6. **jar 名保持稳定、可排序**：加载顺序按文件名排序，`priority` 才是执行顺序；用版本号后缀（`-2.2.0`）便于哈希清单与人工核对。
+7. **目标字节码 17**；驱动里出现 18+ 的 class file 时，`UnsupportedClassVersionError` 发生在实例化阶段，错误会被包装成 `驱动加载失败`。
+
+## 七、版本与兼容规则
+
+mclhr 有两个版本号，含义不同：
+
+| 常量 | 值 | 作用 |
+| --- | --- | --- |
+| `Ld.VERSION` | `2.2.0` | 构件版本（与 Gradle `version` 一致） |
+| `Ld.API_VERSION` | `1` | 契约版本，运行期强制比较 |
+
+`DriverDescriptor.apiVersion` 必须等于 `Ld.API_VERSION`。core 的比较是**精确相等**，没有「向后兼容窗口」：驱动声明 1 而 core 是 2 会被拒绝，反之亦然。所以任何会破坏驱动的 ld-spi 改动，都必须把 `Ld.API_VERSION` 加一，并让所有驱动重新编译、重写 `descriptor()`。
+
+同一 `API_VERSION` 内允许与不允许的改动：
+
+| 改动 | 二进制兼容 | 规则 |
+| --- | --- | --- |
+| 新增操作类型（新的 `Operation` 子类）与对应 DTO | 是 | 旧驱动不订阅即可，属于加法 |
+| 新增带 `default` 实现的接口方法 | 是 | 旧实现类仍可加载 |
+| 新增 `record` 类型或新的静态工厂 | 是 | 不影响既有描述符 |
+| 给 `Driver` 增加抽象方法 | 否 | 所有驱动编译期实现，必须升 `API_VERSION` |
+| 给 `MclhrBus` 增加抽象方法 | 否 | 任何自行实现总线的嵌入方会断裂 |
+| 修改或删除已有公开方法 / 类型 / 字段 | 否 | 描述符变化，`NoSuchMethodError` |
+| 调整 `record` 组件顺序、类型或数量 | 否 | 构造器与访问器描述符同时变化 |
+| 修改 `enum` 常量顺序 | 否 | `ordinal()` 与序列化语义变化 |
+| 把 `final` 类改成非 `final`（或反向） | 谨慎 | 去掉 `final` 二进制兼容；加上 `final` 会让旧子类链接失败 |
+| 提升字节码目标版本 | 否 | 旧 JVM 直接拒绝 |
+| 修改 `apiVersion` 校验逻辑或错误文本 | 行为变更 | 不算二进制破坏，但会破坏按文本断言的测试 |
+
+版本号怎么动，按这张表执行：
+
+| 版本位 | 触发条件 | `API_VERSION` |
+| --- | --- | --- |
+| patch（`2.2.x`） | 文档、日志文本、内部实现、bugfix，无公开面变化 | 不变 |
+| minor（`2.x.0`） | 只做加法：新操作、新 DTO、新工具类 | 不变 |
+| major（`x.0.0`） | 删除 / 改名 / 改签名 / 改记录组件 / 破坏性语义 | 加一 |
+
+跨版本组合的结论只有三条：驱动 `apiVersion` 与 core `API_VERSION` 不等 → 拒绝；相等且只用到仍然存在的旧 API → 可加载；相等但依赖了已删除或改签名的成员 → 链接期失败。mclhr 不提供多版本适配层，也不会尝试「尽力加载」。
+
+## 八、驱动哈希校验
+
+驱动当前没有签名机制，只有 SHA-256 清单：`mc drivers --write-hashes <file>` 生成，`--verify <file>` 校验。清单格式与 `sha256sum` 一致，两个空格分隔：
+
+```text
+<64 位小写 hex>  <jar 文件名>
+```
+
+校验以**已加载注册表**为准，逐项输出：
+
+| 输出 | 含义 | 是否计入失败 |
+| --- | --- | --- |
+| `[OK] <jar>` | 哈希一致 | 否 |
+| `[MISMATCH] <jar>` | 哈希不同，附期望值与实际值 | 是 |
+| `[MISSING] <name>` | 清单里有、本次没加载 | 是 |
+| `[EXTRA] <jar>` | 本次加载了、清单里没有 | 否 |
+
+有失败时退出码为 1，并打印 `驱动校验失败: <n> 项`；全部通过时打印 `驱动校验通过: <n> 个`。校验只回答「这个 jar 是不是清单里那一个」，不证明发布者身份；密钥签名尚未实现，不要把 SHA-256 清单当供应链安全措施。
+
+```mermaid
+sequenceDiagram
+    participant CI as 构建机
+    participant CLI as mc drivers
+    participant Registry as DriverRegistry
+    participant File as 哈希清单
+    CI->>CLI: --write-hashes drivers.sha256
+    CLI->>Registry: 加载并读取 DriverInfo.sha256
+    Registry-->>CLI: 每个驱动的 jar 名与哈希
+    CLI->>File: 写入 sha256 加两个空格加 jar 名
+    CI->>CLI: --verify drivers.sha256
+    CLI->>Registry: 重新加载并逐项比较
+    Registry-->>CLI: OK / MISMATCH / MISSING / EXTRA
+    CLI-->>CI: 全部通过退出 0，否则退出 1
+```
+
+## 九、core 的清单与 Agent ABI
+
+`mclhr-2.2.0.jar` 同时是 CLI 与 Java Agent，靠清单里的固定属性：
+
+| 属性 | 值 | 作用 |
+| --- | --- | --- |
+| `Main-Class` | `com.hibernet.mclhr.MclhrCli` | `java -jar` 入口 |
+| `Premain-Class` | `com.hibernet.mclhr.agent.MclhrAgent` | `-javaagent` 启动期入口 |
+| `Agent-Class` | `com.hibernet.mclhr.agent.MclhrAgent` | 动态 attach 入口 |
+| `Can-Redefine-Modules` | `true` | 允许 `redefineModule` 做 opens / exports |
+| `Can-Retransform-Classes` | `true` | 为上层 agent 串联预留 |
+| `Implementation-Title` / `Implementation-Version` | `mclhr` / `2.2.0` | 诊断与版本核对 |
+
+`MclhrAgent.premain(String, Instrumentation)` 读取 `-javaagent:<jar>=<plan.json>`（或 `-Dmclhr.agent.plan`），应用属性、classpath、opens / exports，再按 `-Dmclhr.drivers` 或内嵌资源派发 `ApplyJvm`。它**不做字节码变换**；需要改写字节码的上层 agent 应在自己的 `premain` 里先应用计划、再做变换。
+
+Agent 计划的 JSON 也是跨进程契约（由启动器进程写、由游戏 JVM 的 `premain` 读），字段名不可随意改：
+
+| 字段 | 类型 | 说明 |
+| --- | --- | --- |
+| `classpath` | 字符串数组 | 要追加的 jar 路径 |
+| `properties` | 对象 | 要设置的系统属性 |
+| `opens` / `exports` | 对象数组 | 每项含 `source`、`package`、`targets` |
+| `verbose` | 布尔 | 逐项打印应用过程 |
+| `instanceRoot` | 字符串 | 实例根，驱动判定的输入 |
+| `versionId` / `side` / `mainClass` | 字符串 | 驱动匹配依据 |
+| `modDirectories` | 字符串数组 | 额外 mod 目录 |
+
+`AgentPlan.parse` 只要求根节点是对象，缺失字段取默认（空数组 / `false` / `null`），未知字段忽略；`parseAccess` 解析形如 `java.base/java.util.jar=cpw.mods.securejarhandler,ALL-UNNAMED` 的字符串，没有 `=` 或 `/` 时直接丢弃该项。
+
+内嵌 core 的宿主需要注意：core jar 里已经有 `com.hibernet.mclhr.ld.*` 与 `mclhr/drivers/*`，如果宿主自己又依赖 `mclhr-ld-spi`，同一个类会在同一加载器出现两份，完整性检查会报 `duplicate-class`；二进制上通常「先到先得」，但这是不稳定行为，应当从依赖里去掉重复的那一份。
+
+## 十、变更检查清单
+
+驱动作者每次发版前：
+
+1. `descriptor().apiVersion()` 等于目标 core 的 `Ld.API_VERSION`；
+2. jar 内的 `META-INF/services/com.hibernet.mclhr.ld.Driver` 指向真实存在的实现类；
+3. jar 里没有 `com/hibernet/mclhr/ld/` 下的类（`unzip -l` 检查）；
+4. 驱动 id 与上一版一致（改名等价于新驱动，会撞 `重复的驱动 id` 或让优先级失效）；
+5. 只用 `mclhr-ld-spi` 的公开类型，不链接 core 内部类；
+6. class file 版本不高于 61；
+7. 重新生成并提交哈希清单。
+
+core 维护者每次改 `ld-spi` 前：
+
+1. 是否删除 / 改名 / 改签名 / 改记录组件 / 改枚举顺序；
+2. 是否给 `Driver`、`MclhrBus`、`Operation`、`OperationHandler` 增加抽象成员；
+3. 是否改了 `apiVersion` 校验、发现顺序、类加载白名单或错误文本；
+4. 任何一项为「是」都按 major 处理并加 `API_VERSION`，否则只能做加法。

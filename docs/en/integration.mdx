@@ -1,0 +1,307 @@
+---
+title: Integration
+description: Consume mclhr as a library or as a Java Agent - JDK 17 requirement, jar layout, Gradle file dependencies and composite builds, Java Agent mode, driver placement and ServiceLoader, shading constraints, logging bridge, and the classpath versus module path boundary.
+audience: developers
+package: mclhr
+version: 2.2.0
+toc: true
+---
+
+mclhr is a Java library and a Java Agent. It ships no player-facing UI and makes no decisions for the host: the host hands it library coordinates, version JSON, and installer args files, and mclhr works out the classpath, module path, JVM properties, and launch arguments, then runs a product-level preflight before launch. Consuming mclhr therefore comes down to four engineering questions: which jar to take, how to wire it into the build, who loads drivers at runtime, and how the host's own class loading and logging coexist with it.
+
+This page covers integration only. For API details see [API](api); for complete runnable snippets see [Examples](examples).
+
+## 1. Prerequisites and artifact shapes
+
+Confirm three things first:
+
+- JDK 17+. `build.gradle.kts` uses `options.release.set(17)` and `build.ps1` uses `javac --release 17`. Running on JDK 21 or 25 is fine, but the compile target stays 17; do not write host code against newer APIs and expect mclhr to follow.
+- Zero third-party dependencies. Core depends only on the in-repository `mclhr-ld-spi` project; there are no compile-time dependencies on Guava, Gson, or SLF4J. SLF4J is probed reflectively at runtime, and if it is absent mclhr falls back to stderr.
+- License LGPL-2.1 (`LICENSE`). Linking it as a library does not change the host's license; redistributing a modified mclhr is subject to LGPL.
+
+Two artifact paths are easy to confuse:
+
+| Artifact | Produced by | Contents |
+| --- | --- | --- |
+| `build/mclhr.jar` | `build.ps1` | Single-file CLI + Agent, no version in the file name |
+| `build/libs/mclhr-2.2.0.jar` | `./gradlew jar` | Same contents, named with the version |
+| `build/drivers/mclhr-driver-*.jar` | `build.ps1` | The three drivers, as separate jars |
+| `ld-spi/build/libs/mclhr-ld-spi-2.2.0.jar` | `./gradlew :ld-spi:jar` | The contract artifact, already embedded in core |
+
+The internal layout of the core jar determines how it can be used:
+
+```text
+mclhr.jar
+├─ com/hibernet/mclhr/**             core: facade, resolution, ext.minecraft, agent, CLI
+├─ com/hibernet/mclhr/ld/**          ld-spi: Driver / MclhrBus / DTOs / MclhrLog (31 classes)
+├─ mclhr/drivers/index.txt           bundled driver index
+├─ mclhr/drivers/mclhr-driver-fabric.jar
+├─ mclhr/drivers/mclhr-driver-forge.jar
+├─ mclhr/drivers/mclhr-driver-neoforge.jar
+└─ META-INF/MANIFEST.MF
+```
+
+The manifest declares both entry points, CLI and Agent:
+
+```text
+Main-Class: com.hibernet.mclhr.MclhrCli
+Premain-Class: com.hibernet.mclhr.agent.MclhrAgent
+Agent-Class: com.hibernet.mclhr.agent.MclhrAgent
+Can-Redefine-Modules: true
+Can-Retransform-Classes: true
+```
+
+Two easy mistakes:
+
+1. The core jar has **no** `META-INF/services/com.hibernet.mclhr.ld.Driver`. The service declarations live inside the three bundled driver jars. `DriverRegistry` first extracts those nested jars to a temporary directory, then loads each one with its own class loader. Flatten only the core classes into the host and drop the `mclhr/drivers/` resources, and the default drivers disappear, leaving you on the built-in fallback.
+2. `mclhr.jar` is both the CLI and the Agent, but the two paths assume different classpaths. The CLI expects core on the system classpath; under `-javaagent`, core is loaded by the agent itself and the game classpath may contain no mclhr at all.
+
+The single-file shape has a size cost: core carries the 31 ld-spi classes plus three bundled driver jars, so a host that only resolves libraries still pays for `ext.minecraft` and the agent. That is deliberate: one jar is much harder to get wrong than two artifacts, a slim core and a full agent. If you must trim, exclude packages (for example `com.hibernet.mclhr.ext.minecraft.*`) rather than repacking the nested drivers, which would break the isolation assumptions in section 5.
+
+```mermaid
+flowchart TB
+    subgraph Host["Host project"]
+        Code["Host code"]
+        Fat["Host fat jar or Agent jar"]
+    end
+    Core["mclhr.jar: core with embedded ld-spi"]
+    Bundled["mclhr/drivers: bundled driver jars"]
+    External["External driver directory"]
+    Contract["Contract package com.hibernet.mclhr.ld"]
+    Code -->|"compile against"| Core
+    Fat -->|"unpacked with zipTree"| Core
+    Core -->|"loaded by default"| Bundled
+    External -->|"takes precedence"| Contract
+    Bundled -->|"discovered via ServiceLoader"| Contract
+    Core --> Contract
+```
+
+## 2. Gradle: file dependency, composite build, source
+
+A **file dependency** suits hosts that want exactly one jar:
+
+```kotlin
+// build.gradle.kts
+dependencies {
+    // single artifact: core + embedded ld-spi + embedded drivers
+    implementation(files("third_party/mclhr/build/mclhr.jar"))
+}
+```
+
+`implementation(files(...))` carries no transitive dependencies, and needs none, because the core jar already embeds the contract package and the drivers. What the compiler sees is therefore exactly what runs. If you want the driver API at compile time without shipping mclhr, switch to `compileOnly(files(...))`; but drivers still need the same ld-spi contract versions at runtime, otherwise even the `Driver` interface will be missing.
+
+A **composite build** suits projects where mclhr is checked out as a submodule and compiled together with the host:
+
+```kotlin
+// settings.gradle.kts (host project)
+includeBuild("third_party/mclhr")
+```
+
+```kotlin
+// build.gradle.kts (host project)
+dependencies {
+    implementation("com.hibernet:mclhr:2.2.0")
+}
+```
+
+With `includeBuild`, Gradle replaces `com.hibernet:mclhr:2.2.0` with the local source project; the `group` and `version` are exactly the `com.hibernet` and `2.2.0` declared in `mclhr/build.gradle.kts`. Source changes take effect immediately, with no install step. The `agent/` module in this workspace works this way: `includeBuild("../third_party/mclhr")` in `settings.gradle.kts`, `implementation("com.hibernet:mclhr:2.2.0")` in `build.gradle.kts`. This is composite-build substitution, not evidence that the artifact is published.
+
+**Source inclusion** suits projects that want mclhr compiled inside their own build without a composite build. Add both source roots:
+
+```kotlin
+sourceSets.main {
+    java.srcDir("third_party/mclhr/src/main/java")
+    java.srcDir("third_party/mclhr/ld-spi/src/main/java")
+}
+```
+
+Adding only the core `src` leaves `com.hibernet.mclhr.ld.*` missing, because `DriverRegistry`, `AgentPlan`, and `LaunchPlanner` all reference the contract package; adding only ld-spi gives you interfaces without an implementation. Source inclusion also means doing resource work by hand: `mclhr/drivers/*.jar` and `index.txt` are resources, not Java files, so `srcDir` will not copy them. Wire `resources` or `processResources` yourself. Running without them works, but you get no default drivers and must pass `--drivers` explicitly, or accept the built-in `--no-drivers` fallback.
+
+## 3. Maven: there is no usable remote coordinate today
+
+This must be stated plainly: **this repository configures no publishing**. Neither the root project nor `ld-spi` nor `drivers/*` applies `maven-publish`, there is no `publishing` block, no signing, no POM customization, and no repository URL anywhere in the build. Three consequences:
+
+- No `com.hibernet:mclhr:2.2.0` artifact exists on Maven Central, and documentation must not suggest depending on one;
+- Do not put that coordinate in a `pom.xml` and expect resolution; it only resolves inside a composite build;
+- If you need a remote coordinate, the consumer has to add publishing to mclhr and push to a private or self-hosted repository.
+
+The only practical option for a Maven project is a local install:
+
+```bash
+mvn install:install-file \
+  -Dfile=third_party/mclhr/build/mclhr.jar \
+  -DgroupId=com.hibernet -DartifactId=mclhr \
+  -Dversion=2.2.0 -Dpackaging=jar
+```
+
+After installing into the local `~/.m2`, `pom.xml` can resolve `com.hibernet:mclhr:2.2.0`. That is a local or CI-private install, not a release: another machine must repeat it. If the team genuinely needs a reproducible remote coordinate, the order is: add `maven-publish` to mclhr (`java-library` already calls `withSourcesJar()`, so the POM is generated) then publish to a private repository, then consume it from there. Note that `mclhr.jar` already embeds ld-spi and the drivers, so the POM must not declare a `mclhr-ld-spi` dependency, or the contract classes will exist twice at runtime.
+
+If your IDE also needs sources, install `mclhr-2.2.0-sources.jar` alongside; it does not contain ld-spi sources, which live in `ld-spi/build/libs/mclhr-ld-spi-2.2.0-sources.jar`.
+
+## 4. Java Agent mode
+
+The value of Agent mode is that it collapses two hundred-odd `-D`, `--add-opens`, `--add-exports`, and `-cp` arguments into one JSON plan applied atomically by premain at JVM startup. Generate the plan first:
+
+```bash
+java -jar mclhr.jar mc plan \
+  --instance <instance-dir> --side server \
+  --print agent --out plan.json
+```
+
+Then launch the game JVM with the same jar as an agent:
+
+```bash
+java -javaagent:mclhr.jar=plan.json \
+  -p <module-jars> --add-modules ALL-MODULE-PATH \
+  cpw.mods.bootstraplauncher.BootstrapLauncher --launchTarget forgeserver nogui
+```
+
+The premain order is fixed: read the plan (the path after `=`, falling back to `-Dmclhr.agent.plan=<path>`) then, if drivers are available, dispatch `ApplyJvm` and merge their contributions into the plan, then `System.setProperty` for properties, then `appendToSystemClassLoaderSearch` plus a `java.class.path` rewrite, then `Instrumentation.redefineModule` for opens and exports, then print one summary line.
+
+```text
+[mclhr-agent] applied plan.json: classpath +56, properties 8, opens 2/2, exports 2/2
+```
+
+The CLI prints this summary in Chinese, so match on the ASCII markers (`[mclhr-agent]`, `classpath +`) rather than the prose.
+
+Boundaries you must know:
+
+- The plan JSON fields are `classpath`, `properties`, `opens`, `exports`, `verbose`, plus the driver context `instanceRoot`, `versionId`, `side`, `mainClass`, `modDirectories`. Each `opens` or `exports` entry has `source`, `package`, and `targets`.
+- **Module arguments cannot move into the agent.** `-p` and `--add-modules` must stay on the command line because the module graph is fixed by the time premain runs. `mc run --agent` therefore keeps only `-p`, `--module-path`, `--add-modules`, and `--enable-native-access`, and hands everything else to the plan.
+- The agent only pushes the launcher's computed result into the JVM; it performs no bytecode transformation. To combine it with an existing bytecode agent, chain them: multiple `-javaagent` options run in declaration order, so mclhr applies the plan first and later agents transform afterwards.
+- With no plan file the agent does not fail; it prints that it is idle. If the plan cannot be read it prints the error and continues, so a broken plan never turns a game start into a hard failure.
+- `java.class.path` is appended to, not replaced: existing entries are skipped, and missing jars are warned about and skipped.
+
+Plans are droppable intermediate artifacts: they contain only paths, properties, and module-access declarations, no class-loading behavior, so they are safe to log, attach to bug reports, or inspect by hand. Note that plan paths are absolute paths captured at generation time; moving the instance requires regenerating the plan, otherwise the classpath silently misses everything and the agent only prints one missing-jar warning per entry.
+
+```mermaid
+sequenceDiagram
+    participant L as Launcher process
+    participant P as McCli plan
+    participant J as Game JVM
+    participant A as MclhrAgent
+    participant D as Driver ApplyJvm
+    L->>P: mc plan --print agent --out plan.json
+    P-->>L: AgentPlan JSON
+    L->>J: java -javaagent:mclhr.jar=plan.json plus module args
+    J->>A: premain reads the plan
+    A->>D: dispatch ApplyJvm
+    D-->>A: properties, classpath, opens, exports
+    A->>J: setProperty, append classpath, redefineModule
+    J-->>L: [mclhr-agent] applied summary
+```
+
+## 5. Driver placement, discovery, and ServiceLoader
+
+Drivers are separate jars loaded by core at runtime. Lookup order is precedence order:
+
+| Order | Source | How to disable |
+| --- | --- | --- |
+| 1 | `--drivers <dir>`, repeatable on the CLI | Do not pass it |
+| 2 | `<instance>/.mclhr/drivers` | Delete the directory |
+| 3 | Bundled `mclhr/drivers/*.jar` inside core | `--no-drivers` |
+| 4 | Built-in fallback (legacy code path) | Never reached by default |
+
+The Agent has no CLI, so it expresses the same choice with system properties: `-Dmclhr.drivers=<dir1;dir2>` selects directories and `-Dmclhr.noDrivers=true` disables drivers. `mc run --agent` converts explicit `--drivers` or an instance-level `.mclhr/drivers` into `-Dmclhr.drivers` for you.
+
+The discovery rule is that **every** `*.jar` in the directory is tried, and each jar provides implementations through its service declaration.
+
+```text
+META-INF/services/com.hibernet.mclhr.ld.Driver
+  com.example.mclhr.MyLoaderDriver
+```
+
+Three practical consequences: do not put unrelated jars in a driver directory (every jar is opened as a driver jar, and a missing service declaration is an error); one jar may declare several drivers, but ids must be unique; directories are scanned in `--drivers` order and files within a directory are sorted by name, so behavior is reproducible.
+
+There are three hard checks, and any failure aborts the whole load. The CLI prints these messages in Chinese, so match the ASCII fragments (`META-INF/services`, `API`, `id`):
+
+| Check | Failure message |
+| --- | --- |
+| Service declaration required | `jar has no META-INF/services/com.hibernet.mclhr.ld.Driver: <jar>` |
+| API version must equal `Ld.API_VERSION`, currently 1 | `driver <id> requires API <n>, current core is 1` |
+| Id must be unique within the registry | `duplicate driver id: <id> (<jar>)` |
+
+Driver scanning is one-shot and uncached: every `mc plan`, `mc run`, and `mc drivers` call rescans and remounts, so replacing a driver jar needs a new command, not a host restart. Conversely, a long-running process that builds a `DriverRegistry` at startup will not see drivers added later; the registry must be rebuilt.
+
+Isolation semantics dictate the driver dependency rules:
+
+- Each driver gets a child-first `URLClassLoader`; the parent exposes only `com.hibernet.mclhr.ld.*` and the JDK packages (`java`, `javax`, `jdk`, `sun`, `com.sun`, `org.w3c`, `org.xml`, `org.ietf`).
+- Drivers must **not** bundle ld-spi. The child loader would load its own `Driver` class first, so it would no longer be the same type as the parent's contract, and ServiceLoader would fail or throw a cast error. This is why the drivers in this repository build with `compileOnly(project(":ld-spi"))`.
+- Drivers share no static state; contributed objects must be types from ld-spi.
+- Drivers can only subscribe handlers, contribute data, or throw `DriverException`; they cannot veto, replace the flow, or skip other drivers.
+
+Driver manifests can be verified: `mc drivers --write-hashes <file>` writes `sha256  jar name` lines (the same shape as `sha256sum`), and `mc drivers --verify <file>` reports `OK`, `MISMATCH`, `MISSING`, or `EXTRA` per entry, exiting 1 on failure. This guards against a silently swapped driver directory; it is not a cryptographic signature check.
+
+## 6. Shading and relocation constraints
+
+Compiling mclhr into a host fat jar is allowed. The `agent` module in this workspace simply unpacks it:
+
+```kotlin
+tasks.jar {
+    from({
+        configurations.runtimeClasspath.get()
+            .filter { it.name.startsWith("mclhr-") }
+            .map { zipTree(it) }
+    })
+    duplicatesStrategy = DuplicatesStrategy.EXCLUDE
+    exclude("META-INF/*.RSA", "META-INF/*.SF", "META-INF/*.DSA")
+}
+```
+
+But four lines must not be crossed:
+
+1. **Do not relocate `com.hibernet.mclhr.ld.*`.** Drivers are pre-compiled bytecode running in a child loader and reference `Driver`, `MclhrBus`, and `LaunchDraft` by their original names; the parent exposes exactly that package. Rename it and the driver sees a contract that is not the same class as core's.
+2. **Keep `mclhr/drivers/*.jar` and `index.txt` intact, and keep the nested jars nested.** `DriverRegistry` uses `/mclhr/drivers/index.txt` to find bundled drivers and extracts the inner jars to a temporary directory. Unpack the inner jars and drivers end up in the same loader as core, which destroys isolation and version checks.
+3. **Do not merge `META-INF/services/com.hibernet.mclhr.ld.Driver` into a single file.** Each bundled driver jar carries its own declaration; merging writes all three implementations into one file that points at identically named classes in different loaders.
+4. **Update the manifest attributes.** If you really relocate the core package (the part of `com.hibernet.mclhr` outside `.ld`), `Main-Class`, `Premain-Class`, and `Agent-Class` must be renamed too, otherwise neither `-jar` nor `-javaagent` finds an entry point. Property names such as `-Dmclhr.*` and `mclhr.log.level` are unaffected.
+
+Two further habits: exclude `META-INF/*.SF`, `*.RSA`, and `*.DSA` from the fat jar, because signatures are not trustworthy after repacking; and set `duplicatesStrategy = DuplicatesStrategy.EXCLUDE` so classes already present in the JDK are not written twice.
+
+## 7. Logging bridge
+
+mclhr ships `MclhrLog`; the logger interface is `MclhrLogger`, with SLF4J-style `{}` placeholders. Resolution happens in three tiers:
+
+1. The sink installed by the host via `MclhrLog.setSink(LogSink)`;
+2. A reflective bridge to SLF4J when it is on the classpath (Minecraft environments usually ship `log4j-slf4j2-impl`);
+3. The built-in stderr sink when neither is available.
+
+Taking over is one lambda:
+
+```java
+MclhrLog.setSink((name, level, message, error) ->
+        hostLogger.log(toHostLevel(level), "[" + name + "] " + message, error));
+```
+
+`LogSink` has the signature `log(String loggerName, LogLevel level, String message, Throwable error)`, and the level enum is `LogLevel` with `TRACE`, `DEBUG`, `INFO`, `WARN`, `ERROR`, `OFF`. Two recommendations:
+
+- **Install early.** Sink resolution is lazy and freezes on the first actual log write. Call `setSink` before resolving any library so scan, load, and check messages all reach the host logging framework.
+- **Never use stdout as a log channel.** Under the agent, stdout belongs to the game process; mclhr's agent summary always goes to stderr with the `[mclhr-agent] ` prefix, and driver logging goes through `context.logger()` or `MclhrLog.get(...)`.
+
+Levels are controlled by the system property `-Dmclhr.log.level=DEBUG`, accepting `TRACE|DEBUG|INFO|WARN|ERROR|OFF` with `INFO` as the default; code can also call `MclhrLog.setLevel(LogLevel.DEBUG)`. `mc --verbose` is equivalent to setting `DEBUG`. The design rule is that nothing may fail silently: scan and load paths log per item at DEBUG and summarize at INFO.
+
+## 8. Classpath or module path
+
+The answer is one sentence: **mclhr belongs on the classpath only**.
+
+- mclhr has no `module-info.java` and no `Automatic-Module-Name`; it is an ordinary jar compiled and tested with classpath semantics.
+- Putting it on `--module-path` or `-p` turns it into an automatic module and moves the contract package into a named module, while driver isolation relies on the classpath assumption that the parent loader exposes `com.hibernet.mclhr.ld.*` to child loaders. Service discovery would also fail because the module layer differs.
+- The agent's `appendToSystemClassLoaderSearch` only extends the system class loader. If the host organizes its own classes with custom loaders, inject jars on the host side yourself, or use `MclhrLoader.JarConsumer` to hand resolution results to your own loader. mclhr only resolves; the injection method belongs to the host.
+- `LaunchPlan.modulePath()` is the **game JVM's** module path (used by the Bootstraplauncher in Forge 1.17 and later) and has nothing to do with mclhr's own classpath. Do not conflate them.
+
+If the host itself is a JPMS application, keep mclhr on the classpath and use it from the unnamed module, adding `--add-reads` as needed. Do not add a `module-info` to mclhr and move it to the module path: neither the drivers nor the agent have been validated as named modules.
+
+A common misconception is that placing mclhr on the game module path lets drivers reach game modules. The opposite is true: drivers need only the contract package and read-only DTOs. Module visibility is decided by the game's own launch arguments, and mclhr neither can nor should decide `--add-opens` for the game; those arguments travel verbatim in the `LaunchPlan` or the Agent plan.
+
+## 9. Integration checklist
+
+| Check | Expected | Symptom on failure |
+| --- | --- | --- |
+| JDK version | Compile target 17, run on 17 or newer | `UnsupportedClassVersionError` |
+| Jar shape | Core and ld-spi come from one jar | `NoSuchMethodError` or cast errors |
+| Driver source | Explicit directory, instance directory, or bundled | No "driver mounted" log line |
+| Service declaration | Every driver jar has `META-INF/services/...` | Driver registration exception at load |
+| Agent plan | `plan.json` matches the current instance | premain reports classpath +0 |
+| Module arguments | `-p` and `--add-modules` left on the command line | Immediate module-not-found error |
+| Log sink | `setSink` before the first resolution | Early messages go to stderr |
+
+After integration the boundary still stands: mclhr does not download, does not solve transitive dependencies, does not remap or apply Mixin, and does not take over the loader's internal class loading. It only guarantees that the inputs handed to the loader are complete, readable, and free of duplicates. For more implementation detail start from [API](api), and for the full call chain start from [Examples](examples).

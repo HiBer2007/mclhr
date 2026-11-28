@@ -1,19 +1,26 @@
 ---
 title: mclhr Documentation
-description: Entry points for users, modpack authors, and developers.
+description: Architecture, features, API, ABI, integration, and examples for mclhr.
 ---
 
-# mclhr Documentation
+mclhr is a Java library and Agent for library resolution, launch-plan assembly, and loader-driver runtime. It is not a player-facing launcher.
 
 ```mermaid
 flowchart LR
-    C["CLI / Agent"] --> P["Launch plan"]
-    P --> D["loader-driver"]
-    D --> L["Fabric / Forge / NeoForge"]
-    P --> S["store / library resolution"]
-    S --> L
+    H["Host / launcher"] --> C["mclhr core"]
+    C --> S["store / resolution"]
+    C --> B["ld-spi bus"]
+    B --> F["Fabric driver"]
+    B --> G["Forge driver"]
+    B --> N["NeoForge driver"]
+    C --> A["Agent / CLI"]
 ```
 
-- [Users / server operators](/en/users/mclhr)
-- [Modpack authors](/en/pack-authors/mclhr)
-- [Developers](/en/developers/mclhr)
+## Chapters
+
+- [Architecture](architecture)
+- [Features](features)
+- [API](api)
+- [ABI](abi)
+- [Integration](integration)
+- [Examples](examples)

@@ -1,0 +1,276 @@
+---
+title: 架构介绍
+description: mclhr 的分层、依赖、启动流水线、驱动隔离与扩展点，面向集成方、驱动作者与运行时维护者。
+audience: developers
+package: mclhr
+version: 2.2.0
+toc: true
+---
+
+mclhr（multiver class loader handle runtime）是一个 Java 库，同时提供一个可选的 Java Agent 与命令行入口。它只做一件事：**决定加载器的输入是什么，并保证这些输入完整、可读、不重复**。宿主负责下载、界面、账号与进程管理；加载器自己负责类加载、依赖求解、remap 与 Mixin。
+
+本页写给三类读者：把 mclhr 嵌进自己启动器的集成方、为某个加载器家族写驱动的作者、维护 core 运行时的开发者。它不解释怎么玩 Minecraft，也不假设读者正在写一个启动器界面。
+
+## 一、目标与非目标
+
+### 目标
+
+- 坐标到文件：把 `group:artifact:version[:classifier]` 解析成磁盘上的 jar，允许扁平仓与 Maven 仓按优先级混排；
+- 启动计划：把版本 JSON 与安装器生成的参数文件拼成一条可执行的 JVM 命令行，涵盖 classpath、模块路径、系统属性、程序参数与 native 解压计划；
+- 加载器差异：把「某个加载器家族期望什么形态的输入」抽成独立 jar 里的驱动，通过类型化操作总线挂载；
+- 制品完整性：启动前回答「输入是否缺失、是否重复、是否损坏、声明的类是否真的在 classpath 或模块路径里」；
+- 单文件分发：同一个 jar 既是 CLI 也是 agent，`-javaagent:mclhr.jar=plan.json` 就能在 premain 应用启动计划；
+- 零第三方依赖、JDK 17 及以上。
+
+### 非目标
+
+- 不下载、不解析 POM、不做传递依赖与 Maven 版本范围求解；`mc plan` 只报「缺哪个库」，不负责补全；
+- 不参与加载器内部的类加载、依赖求解、remap、Mixin 应用与单个 mod 的兼容补丁；
+- 不把 `mods/` 里的 jar 塞进 classpath，也不解包 JarJar 与 Fabric JiJ 的嵌套 jar；
+- 不做 side 过滤、能力缺口、mod id 判重与依赖冲突诊断；
+- 不是面向玩家的启动器：没有界面、没有账号体系、没有下载队列。
+
+一句话概括：mclhr 决定「喂给加载器什么」，加载器决定「怎么吃」。
+
+## 二、三层结构
+
+代码库只有三层：core、ld-spi 契约、驱动。三层之间是单向依赖，反向不存在。
+
+```mermaid
+flowchart TB
+    subgraph Host["宿主进程"]
+        App["启动器 / Agent / CI 脚本"]
+    end
+    subgraph Core["mclhr（core）"]
+        Facade["Mclhr 门面 + MclhrResolver"]
+        Planner["ext.minecraft LaunchPlanner"]
+        Bus["DefaultMclhrBus"]
+        Registry["DriverRegistry"]
+        Check["IntegrityChecker"]
+        Agent["MclhrAgent premain"]
+        Cli["MclhrCli / McCli"]
+    end
+    SPI["mclhr-ld-spi：Driver / MclhrBus / DTO / MclhrLog"]
+    F["mclhr-driver-fabric"]
+    G["mclhr-driver-forge"]
+    N["mclhr-driver-neoforge"]
+    Stores["FlatStore / MavenStore"]
+    App --> Facade
+    App --> Cli
+    App --> Agent
+    Facade --> Stores
+    Cli --> Facade
+    Cli --> Planner
+    Planner --> Facade
+    Planner --> Bus
+    Planner --> Check
+    Agent --> Bus
+    Registry --> Bus
+    Registry --> F
+    Registry --> G
+    Registry --> N
+    Bus -->|"实现契约"| SPI
+    F --> SPI
+    G --> SPI
+    N --> SPI
+```
+
+| 模块 | 职责 | 依赖 |
+| --- | --- | --- |
+| `mclhr-ld-spi` | `Driver` 契约、类型化操作总线接口、DTO、日志 API | 无第三方依赖，独立版本号 |
+| `mclhr`（core） | 总线实现、驱动注册与隔离、完整性检查、`ext.minecraft`、JavaFX 扩展、agent、CLI | 只依赖 ld-spi |
+| `mclhr-driver-fabric` | Knot 主类、intermediary、`fabric.addMods` | 编译期只依赖 ld-spi |
+| `mclhr-driver-forge` | `libraryDirectory`，以及额外 mod 目录的明确结论 | 编译期只依赖 ld-spi |
+| `mclhr-driver-neoforge` | `libraryDirectory`、`fml.modFolders` | 编译期只依赖 ld-spi |
+
+## 三、依赖关系与打包形态
+
+依赖方向是刻意设计的：core 认识加载器家族的通用形状，但不认识具体的加载器；驱动认识具体加载器，但不认识 core 的内部实现。因此驱动可以在不重新发布 core 的情况下单独升级，core 也可以在不知道 Fabric 与 Forge 存在的前提下完成库解析。
+
+运行时依赖由父类加载器补齐：驱动 jar 里没有打包 ld-spi 的类，加载驱动时由 core 的父加载器提供契约类型。这条约定避免了「内嵌的 ld-spi 与独立 ld-spi jar 出现两份类型身份」这一经典故障。
+
+打包形态只有一种需要记住：core jar 内嵌 ld-spi 的类与三个驱动。驱动以资源形式放在 `mclhr/drivers/` 下，`index.txt` 记录文件名清单；`DriverRegistry.bundledNames()` 读清单，`bundledDirectory()` 把驱动解压到临时目录后再走普通加载路径。这样 `-javaagent:mclhr.jar=plan.json` 不需要任何额外 classpath，同时驱动仍然被隔离类加载器加载，而不是被塞进系统类路径。
+
+构建产物是 `build/mclhr.jar` 与 `build/drivers/mclhr-driver-*.jar`。`build.ps1 -RunTests` 用 `javac` 与 `jar` 直接构建并跑五个自测；Gradle 路径下 `:ld-spi`、`:drivers:fabric`、`:drivers:forge`、`:drivers:neoforge` 是独立子工程。
+
+## 四、启动流水线
+
+一次完整的计划组装是确定性的：同样的安装目录、同样的请求，产出的命令行逐字节一致。流水线可以拆成八步。
+
+```mermaid
+flowchart TD
+    Inst["安装目录"] --> Meta["版本 JSON 或安装器 args 文件"]
+    Meta --> Merge["inheritsFrom 合并 + rules 过滤"]
+    Merge --> Resolve["MclhrResolver：按 store 顺序查 jar"]
+    Resolve --> Draft["ComposeLaunch 总线派发"]
+    Draft --> Plan["LaunchPlan：主类、classpath、模块路径、JVM 参数、程序参数"]
+    Plan --> Gate{"完整性预检"}
+    Gate -->|"通过"| Emit["命令行 / agent 计划 / 子进程"]
+    Gate -->|"失败"| Stop["报告缺失、重复、损坏"]
+    Emit --> Jvm["游戏 JVM"]
+```
+
+1. 归一化请求：实例根目录、版本 id、side、游戏目录、natives 目录、平台；未指定版本时，`versions/` 下按名字排序取最后一个；
+2. 读取元数据：客户端与服务端优先读版本 JSON；Forge 与 NeoForge 服务端优先读安装器生成的 `win_args.txt` 或 `unix_args.txt`；
+3. 合并继承：`inheritsFrom` 逐层合并，库按 `group:artifact[:classifier]` 去重，子版本覆盖父版本；
+4. 过滤库：`rules` 决定某条目在当前平台与 feature 下是否参与，native 条目分流到解压计划；
+5. 解析文件：每个库按 store 顺序查找，先试版本 JSON 的 `downloads.artifact.path`，再退回坐标推导；声明了 `sha1` 的必须匹配；
+6. 组装计划：主类、JVM 参数、程序参数、classpath、模块路径、native 解压计划收敛成 `LaunchPlan`；
+7. 派发总线：`ComposeLaunch` 交给驱动补充主类、属性、额外库与额外 mod 目录，结果是 `LaunchDraft`；
+8. 预检与交付：默认执行 `IntegrityChecker`，通过后交给宿主决定是打印、写文件还是直接起子进程。
+
+客户端与服务端的差异被显式建模，而不是靠 if/else 糊在一起。客户端从版本 JSON 的 `arguments` 出发，补 `-Djava.library.path` 与 `-Dminecraft.client.jar`；服务端在没有 args 文件时按加载器家族分派：Fabric 走 `KnotServer`，原版走 `net.minecraft.server.Main`，Forge 与 NeoForge 则明确要求安装器生成的 args 文件，因为 `-p` 模块路径与 `-DlegacyClassPath` 的构造属于安装器职责，启动器重新推导必然出错。
+
+`-cp` 的处理值得单独说：Mojang 的 `arguments.jvm` 本来就带一条 `-cp ${classpath}`，启动器必须替换这个选项的值，而不是再追加一条自己的 `-cp`。`LaunchPlanner.applyClasspath` 先找已有的 `-cp`、`-classpath`、`--class-path` 并改值，找不到才追加。
+
+## 五、两相总线与 DTO
+
+总线是 core 与驱动之间唯一的耦合面。它有两个相位，因为「规划命令行」和「改运行中的 JVM」发生在不同时间、不同进程里。
+
+```mermaid
+sequenceDiagram
+    participant L as 启动器进程
+    participant P as LaunchPlanner
+    participant B as DefaultMclhrBus
+    participant D as 驱动
+    participant A as MclhrAgent
+    L->>P: planDetailed LaunchRequest
+    P->>P: 解析版本 JSON 或 args 文件
+    P->>B: dispatch ComposeLaunch
+    B->>D: 按 priority 依次调用处理器
+    D-->>B: 追加主类、属性、库、mod 目录
+    B-->>P: LaunchDraft
+    P-->>L: LaunchPlan 与告警
+    L->>A: 以 javaagent 启动游戏
+    A->>B: dispatch ApplyJvm
+    B->>D: 按 priority 依次调用处理器
+    D-->>B: 属性、opens、额外 classpath
+    A->>A: 应用属性、classpath、模块开放
+```
+
+- `ComposeLaunch`：启动器进程内执行，产出一条命令行，结果类型是 `LaunchDraft`；
+- `ApplyJvm`：游戏 JVM 的 premain 内执行，直接改运行中的 JVM，结果类型是 `JvmDraft`；
+- 订阅签名是 `subscribe(OperationType, priority, handler)`，处理器实现 `handle(DriverContext, R)`；
+- 派发按 `(priority, driverId)` 排序，所有处理器共享同一个结果对象，谁先写谁赢，后来者覆盖；
+- `handles(OperationType)` 让 core 判断「有没有驱动处理这个相位」，没有就退回内置分支；
+- 任一处理器抛异常即 fail-fast，异常信息带上驱动 id 与操作 id，便于归因。
+
+`DriverContext` 按相位持有 `LaunchInput` 或 `JvmInput`，另一侧是 `null`；处理器只应读取与自身操作匹配的那一个。`LaunchDraft` 提供 `mainClass`、`artifact`、`property`、`jvmArg`、`programArg`、`modDirectory`、`note` 七个贡献口，`note` 会作为告警回传给宿主，是驱动解释自己行为的唯一渠道。
+
+```java
+public final class MyDriver implements Driver {
+
+    @Override public DriverDescriptor descriptor() {
+        return DriverDescriptor.of("my-loader", "My Loader", "1.0.0", 100, "example");
+    }
+
+    @Override public void mount(MclhrBus bus) {
+        bus.subscribe(ComposeLaunch.class, 100, (context, draft) -> {
+            if (!context.input().mainClass().startsWith("com.example.loader")) return;
+            draft.mainClass("com.example.loader.ServerMain");
+            draft.property("my.loader.home", context.instanceRoot().toString());
+            draft.artifact(ArtifactRef.optional("com.example", "runtime", "1.0"));
+        });
+    }
+}
+```
+
+`DriverDescriptor.apiVersion` 必须等于 `Ld.API_VERSION`，当前是 `1`；`priority` 只在同一操作内决定执行顺序，数值小的先执行，同值按驱动 id 字典序，它不表达「谁更重要」。驱动之间不共享静态状态，贡献对象必须是 ld-spi 里的类型，否则隔离类加载器会让类型身份对不上。
+
+## 六、DriverClassLoader 隔离
+
+每个驱动一个 `DriverClassLoader`，child-first 委派，父加载器只放行两类名字：`com.hibernet.mclhr.ld.` 前缀的契约与 JDK 包。
+
+```mermaid
+flowchart LR
+    subgraph Parent["父加载器：core 与 JDK"]
+        Ldspi["com.hibernet.mclhr.ld 契约"]
+        CoreImpl["core 实现：bus / check / ext"]
+        Jdk["java / javax / jdk / sun / org.w3c / org.xml"]
+    end
+    subgraph IsoA["DriverClassLoader：fabric"]
+        FA["FabricDriver 与自带依赖"]
+    end
+    subgraph IsoB["DriverClassLoader：forge"]
+        FB["ForgeDriver 与自带依赖"]
+    end
+    FA -->|"只委派"| Ldspi
+    FA -->|"只委派"| Jdk
+    FB -->|"只委派"| Ldspi
+    FB -->|"只委派"| Jdk
+    FA -.->|"不可见"| CoreImpl
+    FB -.->|"不可见"| CoreImpl
+```
+
+隔离带来三个直接结果：
+
+- 驱动可以携带自己的依赖（ASM、Gson、TOML 解析器之类）而不会污染宿主或其他驱动；
+- 驱动看不到 `com.hibernet.mclhr.bus`、`check`、`ext` 等 core 实现类，只能通过总线契约交互，防止驱动作者走内部捷径；
+- 两个驱动之间即使碰巧有同名类也不会互相覆盖，因为它们的类加载器不同。
+
+加载一个驱动 jar 时，注册表做四件事：记录大小与 SHA-256、用隔离加载器通过 `META-INF/services/com.hibernet.mclhr.ld.Driver` 发现实现、检查 API 版本与 id 唯一性、调用 `mount` 并把订阅归属到该驱动 id。任何一个 jar 没有服务声明都会直接失败，而不是静默跳过，失败信息会写清 jar 路径。
+
+发现顺序是固定的：显式 `--drivers` 或 `-Dmclhr.drivers`、实例目录下的 `.mclhr/drivers`、core 内嵌驱动；三者都没有时走内置分支，`--no-drivers` 则强制使用内置分支作为逃生路径。这个顺序意味着用户可以覆盖单个驱动，也可以在完全不配置的情况下拿到可用默认值。
+
+## 七、为什么只决定输入
+
+把边界画在「输入」上不是保守，而是唯一不会互相打架的位置。加载器自己会构造隔离类加载器、扫描 `mods/`、解析 `fabric.mod.json` 与 `mods.toml`、处理 JarJar 与 JiJ 嵌套 jar、做依赖与版本选择。宿主如果提前把模组塞进 classpath，加载器的隔离模型就被绕过：JarJar 的版本范围选择失效，同一份类可能出现两次，Bootstraplauncher 时代的模块层会因为多出来的 jar 直接崩掉。
+
+| 环节 | mclhr 的决定 | 明确不做 |
+| --- | --- | --- |
+| 库 | 哪个坐标对应哪个文件 | 下载、传递依赖、版本范围求解 |
+| classpath | 按声明顺序去重后拼成一条 | 语义上的「依赖完整性」判断 |
+| 模块路径 | 从安装器 args 文件读出并绝对化 | 重新推导 `-p` 的内容 |
+| 主类 | 由版本 JSON 给出，驱动可以按 side 覆盖 | 判断主类在加载器里是否可实例化 |
+| mods 目录 | 只读扫描元数据用于报告 | 把模组加进 classpath、解包嵌套 jar |
+| 额外 mod 目录 | 作为输入交给驱动，由驱动翻译 | 保证所有加载器都支持该形态 |
+
+因此完整性预检也只回答制品级问题：jar 在不在、能不能打开、同一个类有没有在 classpath 内部出现两次、主类与服务实现在不在可见集合里。它不判断依赖是否满足、side 是否匹配、能力是否缺失，也不判断 mod id 是否重复——这些结论需要加载器语义，猜错比不猜更糟。
+
+驱动同样被约束成「只能贡献数据或抛错」：没有 `launch()`，没有 `RuntimeHook`，不能否决流程，也不能跳过其他驱动。Forge 没有额外 mod 目录的等价属性时，驱动会明确告警「只能物化到 mods/」，而不是安静地忽略，这是把「不知道怎么办」变成可观测行为的最小代价。
+
+## 八、完整性预检的边界
+
+预检输入是拼好的启动模型：classpath、module path、natives、主类、声明类。检查分四类：条目必须是普通文件；必须能被 `ZipFile` 打开；`--deep` 时全量读取条目内容以发现截断；主类与声明的类必须能在 classpath 并集或 module path 索引里找到。类重复只在 classpath 内部比较，平台分类 jar、`META-INF/versions/` 下的多版本类、`module-info.class` 与 natives 都不参与。
+
+服务实现缺失只降级为告警，因为加载器经常把 CLI 专用的 provider 放在未安装的依赖里，主路径并不需要它。报告本身是人读的：一行汇总「多少个 jar、多少个类、多少处重复、多少错误与告警」，随后逐条列出 kind 与涉及的文件。`plan` 与 `run` 默认执行预检，`--no-check` 是明确的逃生开关。
+
+## 九、接入方如何消费
+
+第一种消费方式是编译期依赖加运行时内嵌，FLFHMCL 的 agent 就是这么做的：Gradle 组合构建通过 `includeBuild` 指向 mclhr 源码工程，依赖声明为 `com.hibernet:mclhr:2.2.0`，打包时把 `mclhr-` 开头的构件解进 agent jar，于是 premain 阶段不需要任何额外 classpath 就能解析共享库。
+
+它实际用到的只是 core 的一小部分能力：`MclhrBridge` 读实例的 `mclhr.json`，为每个共享库目录同时注册扁平仓与 Maven 仓，用 `JavaFxSupport.resolve` 带进度回调地找 JavaFX，再按当前 JVM 主版本过滤掉其他版本的 jar；解析失败时回退到旧的 HMCL 缓存扫描。`FLFAgent` 用同一份清单加载 Fabric Loader 依赖，失败则回退目录扫描。这条链路不涉及驱动与启动计划，说明 mclhr 的分层确实允许按需取用。
+
+第二种消费方式是启动器只负责写出清单与校验，真正的解析发生在游戏 JVM 里。FLFHMCL 启动器在安装阶段写出 `mclhr.json`（一个 `game` 模块，逐条列出 group、artifact、version 与可选 classifier，跳过与实例 JDK 主版本不匹配的 JavaFX、以及非当前选择的 Fabric Loader），启动前校验清单存在、哈希匹配、库字段完整、没有重复坐标、Loader 版本正确，然后把清单路径通过系统属性传给 agent。mclhr 作为库在这个进程里只出现一次，位置在 premain。
+
+第三种消费方式是进程外：宿主不链接 mclhr，直接调用 CLI 拿计划（`mc plan --print command|argfile|bat|desc|json|agent`），或者生成 agent 计划后用 `-javaagent` 启动。这种方式适合非 Java 宿主与脚本，代价是每次都要起一个新 JVM。
+
+## 十、扩展点
+
+只有五个扩展点值得记住，其余都是内部实现。
+
+| 扩展点 | 做法 | 适用场景 |
+| --- | --- | --- |
+| 自定义 store | 实现 `MclhrStore`，提供 `find`、可选 `findPath`、`describe` | 按版本隔离的实例仓、对象存储缓存、非标准布局 |
+| 新加载器驱动 | 实现 `Driver` 并在 `META-INF/services` 注册 | 新加载器家族、私有分支、实验性契约 |
+| 日志接管 | `MclhrLog.setSink` | 宿主已有日志框架，需要统一时间戳与级别 |
+| jar 注入方式 | `MclhrLoader.JarConsumer` | Agent 的 `Instrumentation`、`URLClassLoader`、自定义加载器 |
+| 计划微调 | `LaunchRequest` 的 placeholder、feature、extra jvm/program arg | 账号参数、分辨率、调试开关 |
+
+`ModCatalog` 与 `ConnectorSupport` 更像可选的工具箱而不是扩展点：前者把外部目录投影进 `mods/`，后者只读诊断 Connector 与 FFAPI 的搭配问题。它们都只依赖公开模型，不修改 core 的流程。
+
+## 十一、版本、兼容与已知风险
+
+三条版本线各自独立：`Ld.VERSION` 是 ld-spi 构件版本，`Ld.API_VERSION` 是驱动必须匹配的契约版本（当前 `1`），core 的版本是 `2.2.0`。驱动版本不匹配会被拒绝加载并给出明确信息，这比让它在运行时以 `NoSuchMethodError` 崩掉好得多。
+
+已经写进设计文档的风险与缓解：驱动 API 可能过早固化，用整数 API 版本加拒绝加载来兜底；隔离会让调试变难，所以异常与日志统一带驱动 id 与操作 id；预检可能误报平台分类 jar，因此有明确的排除规则与 `--no-check`；core 内嵌 ld-spi 可能与独立 jar 出现类型身份冲突，因此驱动 jar 不打包 ld-spi，父加载器只委派契约前缀。
+
+尚未覆盖的部分也写在明处：客户端只有单元测试与 Fabric 服务端复用验证，没有在有 GL 的环境里实跑；Forge 1.12 的 LaunchWrapper 契约未实测；Quilt 只做到识别；下载、版本约束求解与 Maven 语义不在范围内；args 文件的正反向解析只在 Windows 上验证过。
+
+## 十二、验证入口
+
+- `build.ps1 -RunTests`：构建 core 与三个驱动，跑 `SelfTest`、`LoaderSelfTest`、`McSelfTest`、`BusSelfTest`、`CatalogSelfTest`；
+- `scripts/verify-minecraft.ps1`：无头矩阵，覆盖 Fabric、Forge、NeoForge、Connector、驱动模式、agent 加驱动、外部 mod 目录、物化与内置 fallback，当前 14 个场景全部通过，日志落在测试根的 `logs/` 下；
+- `mc drivers --verify <file>`：驱动 SHA-256 清单校验，任何偏差都以退出码 1 结束。
+
+集成方接手时的最小验证序列是：先用 `mc info` 确认实例被正确识别，再用 `mc plan --print desc` 看库与主类，然后跑 `mc check`，最后才 `mc run`。这个顺序把「装配错误」和「加载器运行时错误」分开，排障成本最低。

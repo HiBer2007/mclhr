@@ -1,0 +1,400 @@
+---
+title: 实例
+description: mclhr 的完整示例：内嵌解析坐标与 classpath、生成 Minecraft 启动计划、编写自定义驱动并注册 ServiceLoader、Agent 计划、mods sync 物化、无头服务端启动与完整性检查。
+audience: developers
+package: mclhr
+version: 2.2.0
+toc: true
+---
+
+这一页从「宿主怎么调用」出发，给出七条可以照着改的链路。示例只使用仓库里真实存在的类与方法签名，默认你已经按 [库引入方式](integration) 拿到 `build/mclhr.jar` 或组合构建依赖。
+
+两个约定：命令里的 `mclhr.jar` 指构建产物 `build/mclhr.jar`；`<instance-dir>` 指一个已经装好游戏、`versions/`、`libraries/`、`mods/` 的实例目录（例如启动器实例根目录）。示例不负责下载，mclhr 也不下载。
+
+```mermaid
+flowchart LR
+    A["实例目录与库仓"] --> B["VersionMeta 版本 JSON"]
+    B --> C["LaunchPlanner"]
+    D["DriverRegistry 驱动"] --> C
+    C --> E["LaunchPlan 纯数据"]
+    E --> F["mc run 直接启动"]
+    E --> G["AgentPlan JSON"]
+    G --> H["-javaagent premain"]
+    E --> I["IntegrityChecker"]
+    I --> J["IntegrityReport"]
+```
+
+## 一、准备
+
+构建一次即可，产物名与位置固定：
+
+```powershell
+# 直接构建（含三个驱动与自测）
+.\build.ps1 -RunTests
+
+# 或走 Gradle（产物在 build/libs/ 与 drivers/*/build/libs/）
+./gradlew build
+```
+
+`build.ps1` 产出 `build/mclhr.jar` 与 `build/drivers/*.jar`；Gradle 产出 `build/libs/mclhr-2.2.0.jar` 与 `build/drivers` 之外的分模块 jar。后面示例统一用 `build/mclhr.jar`，走 Gradle 时把文件名换成带版本号的那个即可。
+
+示例假设的实例目录长这样：
+
+```text
+<instance-dir>
+├─ versions/<version-id>/<version-id>.json      版本 JSON（客户端主类、库、参数）
+├─ versions/<version-id>/<version-id>.jar       客户端 jar
+├─ libraries/                                   Maven 布局库仓
+├─ mods/                                        加载器扫描的固定位置
+├─ server.jar                                   服务端 jar（可选，缺失时从 versions/ 找）
+└─ .mclhr/                                      驱动目录、mods.json、物化状态
+```
+
+`LaunchPlanner` 只认这个布局：`versions/` 与 `libraries/` 是固定的相对路径，不会去别处找。所以把实例接进宿主之前，先确认这两层目录名没被改过；改名不会报「目录不存在」，而是表现为「找不到版本」或「找不到库」。
+
+## 二、示例一：在宿主里解析坐标与 classpath
+
+最常用的是门面 `Mclhr`。它只做「坐标 → 文件」，store 的添加顺序就是优先级：
+
+```java
+import com.hibernet.mclhr.Mclhr;
+import com.hibernet.mclhr.MclhrManifest;
+
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.List;
+
+Mclhr mclhr = Mclhr.builder()
+        .store(Path.of("shared-libraries"))            // 扁平仓，优先级最高
+        .maven(Path.of("instance/libraries"))          // Maven 布局仓
+        .store(Path.of("legacy-libraries"))            // 兜底
+        .build();
+
+List<Path> jars = mclhr.resolveCoordinates(List.of(
+        "org.example:engine:1.0",
+        "org.example:engine-native:1.0:windows",
+        "org.example:optional-addon:2.0?optional"));
+
+MclhrManifest manifest = MclhrManifest.parse(
+        Files.readString(Path.of("mclhr.json")));
+String classpath = mclhr.classpath(manifest);          // 平台路径分隔符
+String colonPath = mclhr.classpath(manifest, ":");     // 显式分隔符，供跨平台打包
+```
+
+几个细节值得记住：
+
+- `resolveCoordinates` 返回 `List<Path>`，顺序与输入一致；找不到非 optional 的库时抛 `MclhrException`，消息形如 `找不到库 group:artifact:version（文件名 ..., stores=...）`，`stores=...` 会列出每个仓的描述，排障时先看这一段。
+- 坐标支持三种修饰：`group:artifact:version[:classifier]`、`@<sha1>` 校验、`?optional` 跳过缺失。坐标解析由 `MclhrLibrary.parse` 完成，三到四段都合法。
+- 只想「尽量解析、缺了也继续」时用 `Mclhr.builder().allowMissing()`，或者把该库写成 `?optional`；两者区别是前者对所有库生效，后者只对单个库生效。
+- `classpath` 不会做去重排序：重复坐标解析两次就出现两次。需要去重请在宿主侧先合并坐标列表。
+- 仓的布局可以扩展：`MclhrStore` 是公开 SPI（`find`、`findPath`、`describe`），`MclhrStore.flat` 与 `MclhrStore.maven` 是内置实现，按版本隔离的实例仓可以实现自己的 store 再 `builder.store(customStore)`。
+- `MclhrResolver` 标注为线程安全、可复用，宿主可以在多个线程里共享同一个 `Mclhr` 实例；但 `Mclhr.Builder` 不是线程安全的，只在构造期使用。
+- Maven 仓优先按 `downloads.artifact.path` 这种相对路径查找（`findPath`），找不到才退回「组:名:版本」推导，这一点对 Minecraft 的版本 JSON 很重要，个别库的实际路径与坐标推导结果并不一致。
+- `sha1` 只在坐标或清单里显式给出时才校验，不匹配抛 `SHA-1 不匹配: <path>（期望 ..., 实际 ...）`；没有给就不算哈希，也不做缓存。
+
+命令行等价物，适合在脚本里快速核对：
+
+```bash
+java -jar mclhr.jar resolve --store ./libraries \
+     --library org.example:engine:1.0
+java -jar mclhr.jar classpath --manifest mclhr.json --store ./libraries
+```
+
+`resolve` 每行输出一个绝对路径，`classpath` 输出一行平台分隔符拼接结果；两者都支持重复 `--store`，顺序即优先级。
+
+## 三、示例二：生成 Minecraft 启动计划
+
+`LaunchPlanner` 把一个实例目录变成 `LaunchPlan`。服务端与客户端的差异由 `LaunchRequest.Side` 决定：客户端必须显式给版本号，服务端优先读安装器生成的 args 文件，读不到才按版本 JSON 推导。
+
+```java
+import com.hibernet.mclhr.bus.DriverRegistry;
+import com.hibernet.mclhr.ext.minecraft.LaunchPlan;
+import com.hibernet.mclhr.ext.minecraft.LaunchPlanner;
+import com.hibernet.mclhr.ext.minecraft.LaunchRequest;
+import com.hibernet.mclhr.ext.minecraft.PlanResult;
+
+import java.nio.file.Path;
+import java.util.List;
+
+Path instance = Path.of("instances/forge-1.20.1");
+
+DriverRegistry drivers = DriverRegistry.load(List.of(Path.of("build/drivers")));
+// 没有外部驱动时用内嵌：DriverRegistry.loadBundled()
+
+LaunchPlanner planner = new LaunchPlanner(instance, drivers);
+LaunchRequest request = new LaunchRequest()
+        .versionId("1.20.1-forge-47.4.29")
+        .side(LaunchRequest.Side.SERVER)
+        .addModDirectory(Path.of("D:/shared-mods"))
+        .addProgramArg("nogui")
+        .feature("has_custom_resolution", false)
+        .checkIntegrity(true)
+        .deepCheck(false);
+
+PlanResult result = planner.planDetailed(request);
+result.warnings().forEach(warning -> System.err.println("[warn] " + warning));
+
+LaunchPlan plan = result.plan();
+List<String> command = plan.command(Path.of(javaExecutable));
+String argFile = plan.argFileText();        // 可直接喂给 java @argfile.txt
+String describe = plan.describe();          // 人工排查用
+```
+
+要点：
+
+- `planDetailed` 与 `plan` 的区别只有一个：前者带回非致命告警（未解析占位符、可选库缺失、服务端走版本 JSON 推导等），后者丢弃它们。生产接入应该用 `planDetailed` 并把告警写进日志。
+- `LaunchPlan` 是纯数据：`jvmArgs`、`mainClass`、`programArgs`、`workingDirectory`、`classpath`、`modulePath`、`natives`。是否起进程、怎么显示、怎么写日志，全部由宿主决定。
+- 传入 `DriverRegistry` 后，`ComposeLaunch` 会在规划阶段执行：Fabric 驱动把服务端主类换成 `KnotServer` 并补 `intermediary`，Forge 与 NeoForge 驱动补 `libraryDirectory`，NeoForge 还会把额外 mod 目录展开成 `fml.modFolders` 的 jar 列表。
+- `addModDirectory` 只是输入，形态由驱动翻译；Forge 没有等价属性，驱动会明确告警，此时应改用下一节的 `mc mods sync` 物化。
+- `checkIntegrity(true)` 会在规划后立刻做一次制品预检，失败抛 `McException`；`deepCheck(true)` 才读取全部条目做 CRC 校验，慢但更彻底。
+
+服务端的两条取数路径值得单独说明。安装器会在 `libraries/net/minecraftforge/forge/<ver>/` 或 `libraries/net/neoforged/neoforge/<ver>/` 下写 `win_args.txt`（Linux、macOS 是 `unix_args.txt`），里面是全套 `-p`、`--add-opens`、`-DlibraryDirectory`、`-DlegacyClassPath` 与主类；`LaunchPlanner` 会把它切成参数列表，并把相对路径按实例根绝对化，分隔符按文件名判断（`unix_args.txt` 用冒号，其余用分号）。目录里存在多个安装版本时按目录名排序取最后一项，如果 `--version` 出现在某个目录名里则优先匹配那个目录；所以「同实例装了两代 Forge」时要靠 `--version` 明确指定。找不到 args 文件时才退回版本 JSON，并给出一条 `server 未找到 args 文件，按版本 JSON 推导（loader=...）` 的告警；两者都没有就直接抛异常，原文是 `服务端启动需要 --version：没有 versions/ 也没有安装器生成的 args 文件`。
+
+命令行等价物：
+
+```bash
+java -jar mclhr.jar mc plan --instance <instance-dir> --side server \
+     --print desc --out plan.txt
+```
+
+`--print` 支持 `command`、`argfile`、`bat`、`desc`、`json`、`agent` 六种形态，`--out` 写文件、不写则打印到 stdout，告警始终走 stderr。
+
+## 四、示例三：写一个自定义驱动
+
+驱动是「某个加载器期望的输入形态」的适配器。它实现 `Driver`，在 `mount` 时订阅操作，只能贡献数据：
+
+```java
+package com.example.mclhr;
+
+import com.hibernet.mclhr.ld.Driver;
+import com.hibernet.mclhr.ld.DriverDescriptor;
+import com.hibernet.mclhr.ld.bus.ApplyJvm;
+import com.hibernet.mclhr.ld.bus.ComposeLaunch;
+import com.hibernet.mclhr.ld.bus.MclhrBus;
+import com.hibernet.mclhr.ld.data.ArtifactRef;
+
+import java.io.File;
+import java.nio.file.Path;
+
+public final class MyLoaderDriver implements Driver {
+
+    @Override
+    public DriverDescriptor descriptor() {
+        return DriverDescriptor.of("my-loader", "My Loader", "1.0.0", 100, "示例加载器");
+    }
+
+    @Override
+    public void mount(MclhrBus bus) {
+        bus.subscribe(ComposeLaunch.class, 100, (context, draft) -> {
+            if (context.input() == null
+                    || !context.input().mainClass().startsWith("com.example.loader")) {
+                return;
+            }
+            draft.mainClass("com.example.loader.ServerMain");
+            draft.property("my.loader.home", context.instanceRoot().toString());
+            draft.artifact(ArtifactRef.optional("com.example", "loader-runtime", "1.0"));
+            draft.note("my-loader 已介入规划");
+        });
+
+        bus.subscribe(ApplyJvm.class, 100, (context, draft) -> {
+            if (context.jvm() == null || context.jvm().modDirectories().isEmpty()) {
+                return;
+            }
+            draft.property("my.loader.extraMods", String.join(File.pathSeparator,
+                    context.jvm().modDirectories().stream().map(Path::toString).toList()));
+            draft.note("my-loader 已介入 premain");
+        });
+    }
+}
+```
+
+注册靠服务文件，不需要任何注解或反射：
+
+```text
+src/main/resources/META-INF/services/com.hibernet.mclhr.ld.Driver
+  com.example.mclhr.MyLoaderDriver
+```
+
+构建脚本的关键是「只编译期依赖契约包」，运行时由 core 的父加载器提供：
+
+```kotlin
+plugins { `java-library` }
+
+dependencies {
+    compileOnly(files("third_party/mclhr/build/mclhr.jar"))
+}
+
+java {
+    sourceCompatibility = JavaVersion.VERSION_17
+    targetCompatibility = JavaVersion.VERSION_17
+}
+
+tasks.jar {
+    archiveFileName.set("mclhr-driver-example.jar")
+}
+```
+
+驱动 jar 里**不要**打包 ld-spi：每个驱动由 child-first 类加载器加载，自带一份契约类就会与父加载器里的 `Driver` 不是同一个类型。也不要打包 core 的任何类。
+
+加载与自检：
+
+```bash
+java -jar mclhr.jar mc drivers --drivers build/drivers --verbose
+java -jar mclhr.jar mc plan --instance <instance-dir> --side server \
+     --drivers build/drivers --print desc
+```
+
+`mc drivers` 会打印 `ID`、`VERSION`、`PRIORITY`、`SIZE`、`SHA256` 与 `NAME / JAR`，最后一行是处理器总数。常见失败原文：目录里混入非驱动 jar 会报 `jar 中没有 META-INF/services/com.hibernet.mclhr.ld.Driver: <jar>`；`apiVersion` 不匹配会报 `驱动 <id> 需要 API <n>，当前 core 是 1`；id 撞车会报 `重复的驱动 id: <id>（<jar>）`。
+
+订阅与执行语义也决定驱动怎么写：
+
+- 同一个操作的所有处理器按 `(priority, driverId)` 升序执行，共享同一个草稿对象，数值小的先执行；同优先级按驱动 id 的字典序，所以行为可复现，不需要「注册顺序」这种隐含约定。
+- 处理器只能往草稿里追加或覆盖字段，不能否决其它驱动的贡献，也不能改变执行顺序。想「只在自己匹配时生效」，就在处理器开头做判断并直接返回，内置驱动都是这个写法。
+- 任一处理器抛 `DriverException` 或运行时异常，整个 `dispatch` fail-fast，异常文本会带上驱动 id 与操作 id：`驱动 '<id>' 在操作 '<op>' 失败: ...`。所以驱动里的防御性判断（主类是否匹配、目录是否存在）不是可选项，写漏了会把别人的启动也一起带崩。
+- 驱动按契约只应订阅处理器；虽然总线视图上也暴露了 `dispatch`，但驱动主动派发会让归属与顺序变得不可预测，不要这么用。
+
+## 五、示例四：Agent 计划
+
+Agent 模式适合「命令行太长、加载器又要求这些参数必须在 JVM 启动时就位」的场景。分两步：
+
+```bash
+# 1) 生成 AgentPlan JSON（字段：classpath、properties、opens、exports、上下文）
+java -jar mclhr.jar mc plan --instance <instance-dir> --side server \
+     --print agent --out plan.json
+
+# 2) 同一个 jar 既是 CLI 也是 agent
+java -javaagent:mclhr.jar=plan.json \
+     -p <module-jars> --add-modules ALL-MODULE-PATH \
+     cpw.mods.bootstraplauncher.BootstrapLauncher --launchTarget forgeserver nogui
+```
+
+如果不想手写第二步，让 `mc run --agent` 代劳——它会在临时目录生成计划，并把驱动目录转成系统属性：
+
+```bash
+java -jar mclhr.jar mc run --instance <instance-dir> --side server \
+     --agent build/mclhr.jar --drivers build/drivers \
+     --java <java-17-exe> --extra-arg nogui \
+     --stop-on "Done (" --timeout 240
+```
+
+```mermaid
+sequenceDiagram
+    participant U as 调用方
+    participant M as McCli plan
+    participant R as DriverRegistry
+    participant J as 游戏 JVM
+    participant A as MclhrAgent
+    U->>M: mc plan --print agent
+    M->>R: 加载驱动并派发 ComposeLaunch
+    R-->>M: 主类、属性、额外库
+    M-->>U: plan.json
+    U->>J: java -javaagent:mclhr.jar=plan.json 加模块参数
+    J->>A: premain 读取计划
+    A->>R: 派发 ApplyJvm
+    R-->>A: 属性、classpath、opens、exports
+    A-->>J: 应用完成并打印汇总
+```
+
+边界重申一次：`-p` 与 `--add-modules` 必须留在命令行，premain 无法再改模块图；agent 汇总固定写 stderr，前缀 `[mclhr-agent] `，成功时形如 `已应用 plan.json：classpath +56，属性 8，opens 2/2，exports 2/2`。计划里的路径是绝对路径，实例搬家后要重新生成。
+
+计划文件可以手工检查，结构就是普通 JSON：顶层 `classpath` 是字符串数组，`properties` 是键值对象，`opens` 与 `exports` 是「模块 + 包 + 目标」三段对象的数组。要确认某个 `--add-opens` 是否真的生效，打开 `[mclhr-agent]` 的汇总行看 `opens` 的命中数，再用 `--verbose` 让 agent 逐条打印「模块/包 → 目标（生效=true/false）」。注意 `Instrumentation.redefineModule` 的参数顺序是 reads、exports、opens、uses、provides，写反了会表现为「报告 opens 成功但加载器仍抛 `InaccessibleObjectException`」。
+
+## 六、示例五：`mc mods sync` 把外部目录投影进 mods/
+
+Forge 只扫描 `mods/`，而模组往往放在共享目录里。`ModCatalog` 做的是「物化视图」：把来源目录投影到 `mods/`，不改源文件、不解包嵌套 jar、可重复执行。
+
+配置写在实例里，命令行也可以追加：
+
+```json
+{
+  "sources": [
+    { "path": "D:/shared-mods", "mode": "link", "priority": 100 },
+    { "path": "../mods-archive", "mode": "copy", "priority": 10 }
+  ]
+}
+```
+
+```bash
+# 先看计划，不落盘
+java -jar mclhr.jar mc mods sync --instance <instance-dir> \
+     --mod-dir D:/shared-mods --dry-run
+
+# 正式投影，删除来源已消失的条目
+java -jar mclhr.jar mc mods sync --instance <instance-dir> \
+     --mod-dir D:/shared-mods --mode link --prune
+
+# 让 plan / run 先同步再按普通实例启动
+java -jar mclhr.jar mc run --instance <instance-dir> --side server \
+     --mod-dir D:/shared-mods --materialize --extra-arg nogui
+```
+
+报告里每条目的动作是 `LINKED`、`COPIED`、`SYMLINKED`、`EXISTING`、`DUPLICATE_ID`、`NAME_COLLISION`、`STALE`、`REPLACED`、`SKIPPED` 之一；`NAME_COLLISION` 与 `SKIPPED` 会让 `Report.ok()` 为假、命令退出码为 1，其余冲突（例如 modId 重复）只记录不报错。状态写在 `.mclhr/materialized.json`，`--prune` 只清理 mclhr 自己创建且哈希未变的文件，用户改过的文件保留并告警。
+
+三种方式的取舍：`link` 是默认值，用硬链接做到零拷贝，跨卷或文件系统不支持时自动退回复制；`copy` 最稳，适合来源会被其它工具删除的场景；`symlink` 在 Windows 上通常需要开发者模式或提权，不适合作为默认。同一个来源目录被 `mods.json` 与 `--mod-dir` 同时指定时只保留一份（先出现的优先），命令行目录的默认优先级是 1000，`mods.json` 里写的 `priority` 数值越大越先投影。
+
+## 七、示例六：无头启动服务端
+
+`mc run` 是启动器加无头验证器：它读子进程输出并原样转发，命中 `--stop-on` 后向 stdin 写 `stop`（每 2 到 3 秒重发，最多 10 次），比 `timeout` 或强杀更接近真实启动。
+
+```bash
+java -jar mclhr.jar mc run --instance <instance-dir> --side server \
+     --version fabric-loader-0.20.1-26.3 \
+     --java <java-25-exe> \
+     --drivers build/drivers \
+     --mod-dir D:/shared-mods \
+     --extra-arg nogui --stop-on "[MCLHR-TEST] jij-nested ok" --timeout 240
+```
+
+退出码语义：命中停止标记返回 0；没命中则返回子进程退出码；等待子进程退出时被中断返回 130；参数或规划失败由 `McException` 处理，退回 2（参数错误在这里统一为 2）。启动前会先打印一行 `[mclhr]` 加完整命令行，方便复制出来单独复现。
+
+常用开关：`--no-check` 跳过启动前的制品预检，`--deep` 打开全量 CRC 校验，`--no-stop` 只在命中标记时记录、不发送 `stop`（要让服务端继续跑时用），`--timeout` 单位为秒，默认 180。
+
+输出处理上还有两点：子进程的 stderr 被重定向合并进 stdout，逐行转发到当前进程的 stdout，所以宿主自己重定向日志时不会丢行；超时线程会在到点后直接强制结束进程，输出里因此可能出现半行日志，判断失败原因时以最后一条完整日志为准。`--stop-on` 建议选纯 ASCII 标记（例如 `Done (`、`[MCLHR-TEST]`），服务端日志的语言设置不会影响匹配。
+
+## 八、示例七：完整性检查
+
+预检只做制品级判断：存在、可读、未损坏、声明类可找到、classpath 内类不重复。它不解析依赖、不判断 side、不检查 mod id 冲突。
+
+```bash
+java -jar mclhr.jar mc check --instance <instance-dir> --side server --deep
+```
+
+命令输出一段报告，形如「完整性检查：N 个 jar，M 个类，K 处重复，E 个错误，W 个告警」，随后每条问题以 `[ERROR]` 或 `[WARN]` 加 kind 列出；有问题时退出码为 1。在代码里可以直接拿到结构化结果：
+
+```java
+import com.hibernet.mclhr.check.CheckRequest;
+import com.hibernet.mclhr.check.IntegrityChecker;
+import com.hibernet.mclhr.check.IntegrityReport;
+
+IntegrityReport report = IntegrityChecker.check(new CheckRequest(
+        plan.classpath(),
+        plan.modulePath(),
+        plan.natives().stream().map(nativeJar -> nativeJar.jar()).toList(),
+        plan.mainClass(),
+        List.of(),
+        true));
+
+System.out.print(report.describe());
+if (!report.ok()) {
+    report.errors().forEach(issue ->
+            System.err.println(issue.kind() + ": " + issue.message()));
+}
+```
+
+kind 的取值覆盖 `missing-jar`、`corrupt-jar`、`duplicate-class`、`main-class`、`service-impl`、`missing-module-path`、`corrupt-module-path`、`corrupt-entry`、`service-read`。其中 `service-impl` 只告警，因为加载器常把 CLI 专用 provider 放在未安装的依赖里；`duplicate-class` 只在 classpath 内部比较，平台分类 jar、`META-INF/versions/*` 与 module path 都不参与。
+
+module path 与 natives 条目只做存在性与可读性检查，不参与类重复比较。这是有意的保守设计：模块化加载器的 jar 往往同名类很多（平台变体、多版本目录），真去比会淹没真正的问题；而 natives 只在解压时才会被读取，提前做全量 CRC 收益很低。所以「`mc check` 通过」只能说明制品层面没坏，不能说明游戏一定能起来——依赖冲突、side 不匹配、mod id 重复、版本范围这些语义问题，仍然由加载器自己判定。
+
+## 九、串成一条流水线
+
+| 步骤 | 命令或调用 | 期望结果 |
+| --- | --- | --- |
+| 解析库 | `Mclhr.resolveCoordinates` | 返回存在的 jar 路径 |
+| 生成计划 | `LaunchPlanner.planDetailed` | 无错误，告警写日志 |
+| 挂驱动 | `DriverRegistry.load` | `mc drivers` 能列出驱动 |
+| 生成 Agent 计划 | `mc plan --print agent` | 得到 `plan.json` |
+| 物化模组 | `mc mods sync --prune` | 报告无冲突 |
+| 启动验证 | `mc run --stop-on` | 退出码 0，日志含停止标记 |
+| 制品预检 | `mc check --deep` | 退出码 0 |
+
+七条链路可以单独用，也可以组合：最省事的是「`mc mods sync` 物化 + `mc run --stop-on` 启动 + `mc check --deep` 预检」；需要在自己的启动器里控制进程生命周期时，用 `LaunchPlanner` 拿 `LaunchPlan` 自己起进程；需要把命令行压到最短时，走 Agent 计划。更多签名见 [API](api)，构建与依赖的边界见 [库引入方式](integration)。

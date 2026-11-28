@@ -1,0 +1,199 @@
+---
+title: Features
+description: mclhr capabilities for library resolution, JavaFX, Minecraft launch plans, loader drivers, external mod directories, materialization, integrity checks, logging, and the agent and CLI.
+audience: developers
+package: mclhr
+version: 2.2.0
+toc: true
+---
+
+This page is organized by capability rather than by command. Each item states the problem it solves, where its boundary is, and how to verify it; capabilities that do not exist are collected in the last section so that readers never infer expectations from an omission.
+
+## 1. Library resolution across stores
+
+A coordinate is `group:artifact:version[:classifier]`, with optional `@sha1` and `?optional` suffixes. The same coordinate maps to different files per layout: flat stores use `group_artifact_version[-classifier].jar` (dots in the group become underscores), Maven stores use `group/path/artifact/version/artifact-version[-classifier].jar`.
+
+A store chain is ordered. `Mclhr.builder().store(...)`, `.maven(...)`, `.stores(...)` and `.storesOf(...)` only append to the chain, earlier entries have higher priority, and `FlatStore` and `MavenStore` mix freely. A custom layout can join by implementing `MclhrStore`.
+
+```mermaid
+flowchart LR
+    C["Coordinate group:artifact:version"] --> S1["Flat store: instance shared libraries"]
+    S1 -->|"miss"| S2["Maven store: libraries"]
+    S2 -->|"miss"| S3["Custom store"]
+    S3 -->|"still missing"| M{"optional or allowMissing"}
+    M -->|"yes"| Skip["Skip and continue with the next library"]
+    M -->|"no"| Fail["Throw not found, list every store probed"]
+    S1 -->|"hit"| V{"sha1 declared"}
+    S2 -->|"hit"| V
+    S3 -->|"hit"| V
+    V -->|"matches"| Ok["Return the jar path"]
+    V -->|"mismatch"| Bad["Throw SHA-1 mismatch"]
+```
+
+Details that are easy to miss:
+
+- Single-library resolution tries the version JSON `downloads.artifact.path` first through `findPath`, then falls back to the coordinate, because a few authoritative paths differ from the derived one;
+- `sha1` is verified only when declared, so local stores do not pay for pointless hashing;
+- A library with `optional=true` returns `null` when missing instead of throwing, which suits entries like intermediary that may legitimately be absent;
+- The not-found error names the coordinate, the expected file name and the description of every store, so diagnosis needs no guessing.
+
+The `mclhr.json` manifest accepts two forms: the recommended `modules` array, each entry with `id` and `libraries`, or a compatibility form with a top-level `libraries` array treated as a single module named `default`. Library entries support `sha1` and `optional`. On the CLI, `--store` repeats and order equals priority, while `--allow-missing` relaxes the missing-library policy globally.
+
+## 2. JavaFX resolution
+
+JavaFX is not a core dependency but an optional extension, because only launchers with a JavaFX UI need it. `JavaFxSupport.resolve(store, legacyCacheHome, progress)` scans the shared library store for jars whose names match `javafx-(base|graphics|controls)` (an `org_openjfx_` prefix is accepted) and skips `-sources` and `-javadoc`. Only when the store yields nothing does it fall back to the old HMCL cache under `dependencies/<platform>/openjfx`. If both are empty it throws, and the message carries both the store and legacy cache paths.
+
+`JavaFxSupport.coordinates(version, classifier)` only builds the three standard module coordinates so they can be written into a manifest; it makes no version decision. Loading several JavaFX versions at once is the caller's problem, for example filtering by the current JVM feature version, and that is the step hosts most often forget.
+
+## 3. Minecraft launch plans
+
+This is the bulk of `ext.minecraft`: turning one instance directory into one command line. The model layer reproduces Mojang rule semantics: with no `rules` the entry is allowed, with `rules` it is disallowed by default and the last matching rule wins, covering `os.name`, `os.arch`, `os.version` and `features`. Both historical `natives` forms are supported: the old `natives` mapping (the main jar goes on the classpath and a separate native jar is extracted) and the newer platform-classified entries (extracted only, never on the classpath). Mixing them makes Windows load Linux native libraries, so the split is explicit.
+
+Version JSON `inheritsFrom` merges layer by layer, deduplicating libraries by `group:artifact[:classifier]` with the child overriding the parent. `arguments.jvm` and `arguments.game` accept both plain strings and `{rules, value}` objects, and the legacy `minecraftArguments` form is tokenized and then run through the same placeholder table. Placeholders cover the standard keys such as `version_name`, `game_directory`, `library_directory`, `assets_root`, `primary_jar` and `classpath_separator`; unresolved keys are recorded and returned as warnings instead of silently producing a wrong command.
+
+Installer-generated args files are the other contract: Forge and NeoForge write `-p`, `-DlegacyClassPath`, `-DlibraryDirectory` and `--add-opens` into `win_args.txt` or `unix_args.txt`. The parser selects the file by platform, selects the path separator by platform (semicolon on Windows, colon elsewhere), and makes every relative path absolute so the working directory no longer has to equal the installation root. It also honours double quotes for installation paths containing spaces. Everything after `-jar` is treated as program arguments, which the shim jar contract requires.
+
+Four launch contract generations share the pipeline but take different branches:
+
+```mermaid
+flowchart TD
+    Req["LaunchRequest"] --> Side{"side"}
+    Side -->|"client"| Json["Version JSON: rules, natives, arguments"]
+    Side -->|"server"| Args{"installer args file present"}
+    Args -->|"yes"| Af["ArgsFile: absolute paths, split classpath and module path"]
+    Args -->|"no"| Kind{"loader family"}
+    Kind -->|"Fabric or Quilt"| Knot["KnotServer plus intermediary"]
+    Kind -->|"vanilla"| Van["net.minecraft.server.Main"]
+    Kind -->|"Forge or NeoForge"| Need["Require installer args file"]
+    Json --> Plan["LaunchPlan"]
+    Af --> Plan
+    Knot --> Plan
+    Van --> Plan
+    Need --> Plan
+```
+
+| Form | Typical versions | Main class and key arguments |
+| --- | --- | --- |
+| Vanilla / Fabric | All versions | `-cp` plus main class; Fabric servers use `KnotServer` and add `-Dfabric.gameJarPath` |
+| Forge LaunchWrapper | 1.16 and earlier | Libraries plus `minecraftArguments`; `--tweakClass` is the loader's business |
+| Forge Bootstraplauncher | 1.17 to 1.21 | `-p` module path, `ALL-MODULE-PATH`, `-DlegacyClassPath`, `-DlibraryDirectory` |
+| Forge shim | 26.x | Only a few arguments, `-jar forge-version-shim.jar`; the shim computes the classpath itself |
+| NeoForge | 20.x and 26.x | Early versions match Bootstraplauncher; 26.x is a plain classpath plus the `startup` main class |
+
+The plan artifact is pure data: main class, JVM arguments, program arguments, working directory, classpath, module path and the natives extraction list. A host can print it as a command line, write an argfile, emit a bat script, output JSON, or generate an agent plan first.
+
+## 4. Loader drivers
+
+A driver adapts "what input shape a loader family expects". Core dispatches `ComposeLaunch` in the planning phase and `ApplyJvm` in the agent phase, and drivers only append data to a draft.
+
+| Loader | Planning contribution | Agent phase | Extra mod directories |
+| --- | --- | --- | --- |
+| Fabric / Quilt | `KnotServer`, `intermediary`, `fabric.gameJarPath` | `fabric.addMods` | Directory supported |
+| NeoForge 20.x / 26.x | `libraryDirectory` | Same | Directory expanded into a jar list |
+| Forge 1.17 to 26.x | `libraryDirectory` | Same | No equivalent property, warning only |
+
+A driver matches on main class prefixes rather than on a registered loader name: Fabric matches `net.fabricmc.loader`, Forge matches `cpw.mods.bootstraplauncher.BootstrapLauncher` or the `net.minecraftforge.bootstrap` prefix, and NeoForge matches the `net.neoforged.fml.startup` prefix, with the planning phase additionally checking for any `net.neoforged` library group. Semantic matching survives changes in how version JSONs are written.
+
+Drivers may also act purely as observers: when Forge receives extra mod directories it warns explicitly that there is no equivalent property and the directories must be materialized into `mods/`, rather than pretending success. That behaviour is valuable during server diagnostics because it separates a configuration mistake from a loader limitation.
+
+Driver sources and their priority: directories given by `--drivers` or `-Dmclhr.drivers`, the instance `.mclhr/drivers`, then the three drivers embedded in core. `--no-drivers` and `-Dmclhr.noDrivers=true` force the built-in branch. Embedded drivers make the default configuration work, while explicit directories make it possible to replace one driver for a canary rollout.
+
+## 5. Extra mod directories
+
+`--mod-dir` repeats, and its only meaning is that these directories are also mod sources; how the loader sees them is up to the driver.
+
+```mermaid
+flowchart LR
+    M["--mod-dir directory list"] --> D{"loader"}
+    D -->|"Fabric"| FA["fabric.addMods: directory list joined by path separator"]
+    D -->|"NeoForge"| NF["fml.modFolders: directory expanded into jar files"]
+    D -->|"Forge"| FG["No equivalent property: warn and require materialization"]
+    FA --> Load["The loader scans and loads on its own"]
+    NF --> Load
+    FG --> Sync["mc mods sync projects into mods/"]
+    Sync --> Load
+```
+
+NeoForge has a trap here: `fml.modFolders` accepts jar file paths, `InDevFolderLocator` treats each entry as a file, and passing a directory yields a not-a-valid-mod-file error. The driver expands each directory into its `*.jar` files and warns when a directory is empty instead of skipping silently. Fabric's `fabric.addMods` is the opposite and accepts the directory itself. Both differences are absorbed by the driver, so the host only supplies directories.
+
+## 6. Mod catalog and mc mods sync
+
+Some loaders only recognize a fixed location. `ModCatalog` therefore provides a materialized view: it projects jars from arbitrary source directories into the instance `mods/` directory with configurable sources, modes and priorities.
+
+Sources come from two places: the `sources` array in `<instance>/.mclhr/mods.json`, where each entry has `path`, `mode` and `priority`, and directories passed with `--mod-dir`, which default to priority 1000. Both merge and deduplicate, then process in descending priority, first come first served; a file name already projected from a higher-priority source is recorded as a collision instead of being overwritten.
+
+```mermaid
+flowchart TD
+    Src["Source directories in descending priority"] --> Jar["Hash each jar with SHA-256"]
+    Jar --> Seen{"file name already projected"}
+    Seen -->|"yes"| Collide["Record a name collision and skip"]
+    Seen -->|"no"| Id{"modId already seen"}
+    Id -->|"yes"| Dup["Keep the first and record it"]
+    Id -->|"no"| Mode{"materialization mode"}
+    Mode -->|"link"| Link["Hard link, fall back to copy across volumes"]
+    Mode -->|"copy"| Copy["Copy"]
+    Mode -->|"symlink"| Sym["Symbolic link"]
+    Link --> State["Write .mclhr/materialized.json"]
+    Copy --> State
+    Sym --> State
+    State --> Prune{"--prune"}
+    Prune -->|"yes"| Clean["Delete only self-created targets with unchanged hashes"]
+    Prune -->|"no"| Done["Done"]
+    Clean --> Done
+```
+
+Several conservative rules apply: never modify source jars, never unpack nested jars; when a target already exists with the same name and different content, warn instead of overwriting; the state file records name, source, SHA-256 and mode, and cleanup touches only self-created targets whose content is unchanged, keeping user-modified files and warning about them; runs are idempotent, so the same source and hash only report an existing entry. `--dry-run` performs every decision without writing, and `--prune` removes entries whose sources disappeared.
+
+Every sync prints a report: a first line with entry count and cleanup count, then one line per action with its source. The action set is `LINKED`, `COPIED`, `SYMLINKED`, `EXISTING`, `DUPLICATE_ID`, `NAME_COLLISION`, `STALE`, `REPLACED` and `SKIPPED`. A name collision or skip means the report is not healthy and the exit code is 1, so scripts can abort on it. `--materialize` folds "sync first, then start" into one step and works with both `plan` and `run`.
+
+## 7. Integrity checks
+
+Checks answer artifact-level questions only, and only within the set visible to one system class loader.
+
+| Check | Rule | Severity |
+| --- | --- | --- |
+| Presence | Classpath, module path and natives entries must be regular files | Error |
+| Readability | Must open as a `ZipFile` | Error |
+| Corruption | Entry reads fail; `--deep` reads all content | Error |
+| Declared class missing | Main class and declared classes must exist in the classpath union or module path index | Error |
+| Service implementation missing | An implementation listed in `META-INF/services` cannot be found | Warning |
+| Duplicate class | The same class name appears twice inside the classpath | Error |
+
+Exclusions are explicit: platform-classified jars (`-linux-`, `-windows-`, `-aarch_64` and friends), multi-release classes under `META-INF/versions/`, `module-info.class`, natives and the module path never take part in duplicate comparison. They belong to different visible sets by construction, and reporting them would only train users to ignore the report.
+
+The report starts with a summary: how many jars, how many classes, how many duplicates, how many errors and warnings; then one line per kind with the files involved. `mc check` only looks at the report and exits 1 on failure; `plan` and `run` inline the same check by default, and `--no-check` is the operator's explicit escape hatch.
+
+## 8. Driver verification
+
+Every loaded driver records its size and SHA-256. `mc drivers --write-hashes <file>` writes a manifest with one line per driver as hash, two spaces and jar file name, matching `sha256sum`; `mc drivers --verify <file>` compares entry by entry and prints `OK`, `MISMATCH` (with expected and actual), `MISSING` (listed but not loaded) and `EXTRA` (loaded but not listed), exiting 1 on any failure.
+
+This is integrity verification, not signing: it guarantees that a jar's content is the expected content, not who produced it. Embedded drivers are hashed after extraction, so the default configuration can be verified too.
+
+## 9. Logging
+
+`MclhrLog.get(...)` returns a `MclhrLogger` that supports SLF4J-style `{}` placeholders and offers `infof`, `warnf`, `debugf` and `tracef` helpers. Output resolution has three levels: a sink installed by the host through `MclhrLog.setSink`, a reflectively bridged SLF4J, then stderr. Minecraft environments usually ship a log4j SLF4J implementation, so logs land in the game log naturally.
+
+Levels are controlled with `-Dmclhr.log.level=TRACE|DEBUG|INFO|WARN|ERROR|OFF`, defaulting to INFO. The rule is that scanning and loading paths are always observable: per-item detail at DEBUG, summaries at INFO, and never "neither an error nor any output". `--verbose` is the CLI's way of switching to DEBUG. Agent output is prefixed with `[mclhr-agent]` and ends with a summary of how many classpath entries, properties and opens/exports were applied.
+
+One localization note: mclhr itself emits Chinese log text and exception messages, while identifiers, property names, jar names, report kinds such as `duplicate-class` and verification markers such as `OK`, `MISMATCH`, `MISSING` and `EXTRA` are ASCII. Scripts should match those stable ASCII markers rather than translated prose.
+
+## 10. Agent and CLI
+
+The same jar is both CLI and agent: the manifest points `Main-Class` at the CLI and `Premain-Class` and `Agent-Class` at `MclhrAgent`, and declares that modules may be redefined. After reading the plan JSON, the agent does four things in premain: apply system properties; append the classpath with `appendToSystemClassLoaderSearch` and rewrite `java.class.path` accordingly; apply opens and exports with `Instrumentation.redefineModule`; and dispatch `ApplyJvm` so drivers can add properties and extra classpath entries. Driver sources match the CLI: directories from `-Dmclhr.drivers` win, the embedded drivers are used when unset, `-Dmclhr.noDrivers=true` turns the phase off, and the original plan is used unchanged when no driver handles `ApplyJvm`.
+
+After applying module access the agent self-checks with `isOpen` and `isExported`, because `redefineModule` takes extra reads, extra exports and extra opens in that order; swapping them produces the illusion of "the log says success but the loader still throws inaccessible". That lets the Forge 1.17 to 1.21 command line collapse from over two hundred arguments into a module path plus a main class, and lets Fabric run with no `-cp` at all.
+
+The CLI has two groups. The first is library-related: `resolve` prints paths, `classpath` prints one classpath line, `javafx` resolves JavaFX. The second is the `mc` subcommands: `info`, `plan`, `run`, `check`, `mods`, `mods sync`, `doctor` and `drivers`. `plan --print` supports `command`, `argfile`, `bat`, `desc`, `json` and `agent`; `run` is a headless verifier by default, forwarding child output, repeatedly writing `stop` to stdin after a `--stop-on` marker matches so the server shuts down gracefully, returning 0 once the marker matched, and letting a watchdog kill the process on timeout.
+
+Exit codes are stable and scripts may rely on them: 0 means success, 1 means a usage error or a failed check, 2 means a runtime exception (including command and argument parsing errors), and `run` returns the child exit code, returns 0 when a stop marker matched, and returns 130 when interrupted.
+
+## 11. Explicit non-features
+
+The following are out of scope; do not expect them:
+
+- No downloads: no POM parsing, no transitive dependencies, no Maven version ranges; `plan` reports which library is missing;
+- No loader semantics: side filtering, capability gaps, mod id deduplication, dependency conflicts and load order are not part of the preflight;
+- No mod runtime handling: no jars from `mods/` on the classpath, no unpacking of JarJar or JiJ, no remapping, no Mixin patching, no renaming of mod jars;
+- No version management: no list of installable versions, no profile merging, no accounts, no asset downloads;
+- Not a launcher UI: no window, no instance list, no download queue;
+- Limited verification coverage: the client has unit tests and Fabric server reuse only, Forge 1.12 and Quilt are untested, and non-Windows platforms have not been exercised.

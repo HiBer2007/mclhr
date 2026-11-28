@@ -1,0 +1,400 @@
+---
+title: Examples
+description: Complete mclhr examples - resolving coordinates and classpath in-process, generating a Minecraft launch plan, writing a custom driver with ServiceLoader registration, Agent plans, mods sync materialization, headless server runs, and integrity checks.
+audience: developers
+package: mclhr
+version: 2.2.0
+toc: true
+---
+
+This page starts from "how the host calls mclhr" and gives seven chains you can adapt directly. The examples use only classes and method signatures that exist in this repository, and assume you already have `build/mclhr.jar` or a composite-build dependency as described in [Integration](integration).
+
+Two conventions: `mclhr.jar` means the build output `build/mclhr.jar`, and `<instance-dir>` means an instance directory that already contains the game, `versions/`, `libraries/`, and `mods/` (typically a launcher instance root). The examples do not download anything, and neither does mclhr.
+
+```mermaid
+flowchart LR
+    A["Instance directory and library stores"] --> B["VersionMeta version JSON"]
+    B --> C["LaunchPlanner"]
+    D["DriverRegistry drivers"] --> C
+    C --> E["LaunchPlan plain data"]
+    E --> F["mc run launches directly"]
+    E --> G["AgentPlan JSON"]
+    G --> H["-javaagent premain"]
+    E --> I["IntegrityChecker"]
+    I --> J["IntegrityReport"]
+```
+
+## 1. Preparation
+
+Build once; the artifact names and locations are fixed:
+
+```powershell
+# direct build (includes the three drivers and the self-tests)
+.\build.ps1 -RunTests
+
+# or via Gradle (artifacts in build/libs/ and drivers/*/build/libs/)
+./gradlew build
+```
+
+`build.ps1` produces `build/mclhr.jar` and `build/drivers/*.jar`; Gradle produces `build/libs/mclhr-2.2.0.jar` plus per-module driver jars instead of `build/drivers`. The examples below use `build/mclhr.jar`; with Gradle, substitute the versioned file name.
+
+The examples assume an instance directory laid out like this:
+
+```text
+<instance-dir>
+├─ versions/<version-id>/<version-id>.json      version JSON (client main class, libraries, args)
+├─ versions/<version-id>/<version-id>.jar       client jar
+├─ libraries/                                   Maven-layout library store
+├─ mods/                                        fixed location scanned by loaders
+├─ server.jar                                   server jar (optional; versions/ is searched otherwise)
+└─ .mclhr/                                      driver directory, mods.json, materialization state
+```
+
+`LaunchPlanner` recognizes only this layout: `versions/` and `libraries/` are fixed relative paths and it looks nowhere else. Before wiring an instance into a host, confirm those directory names were not changed; renaming them does not produce a "directory missing" error, it shows up as "version not found" or "library not found".
+
+## 2. Example 1: resolving coordinates and classpath in the host
+
+The usual entry point is the `Mclhr` facade. It only maps coordinates to files, and store insertion order is priority order:
+
+```java
+import com.hibernet.mclhr.Mclhr;
+import com.hibernet.mclhr.MclhrManifest;
+
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.List;
+
+Mclhr mclhr = Mclhr.builder()
+        .store(Path.of("shared-libraries"))            // flat store, highest priority
+        .maven(Path.of("instance/libraries"))          // Maven-layout store
+        .store(Path.of("legacy-libraries"))            // fallback
+        .build();
+
+List<Path> jars = mclhr.resolveCoordinates(List.of(
+        "org.example:engine:1.0",
+        "org.example:engine-native:1.0:windows",
+        "org.example:optional-addon:2.0?optional"));
+
+MclhrManifest manifest = MclhrManifest.parse(
+        Files.readString(Path.of("mclhr.json")));
+String classpath = mclhr.classpath(manifest);          // platform path separator
+String colonPath = mclhr.classpath(manifest, ":");     // explicit separator for cross-platform packaging
+```
+
+Details worth remembering:
+
+- `resolveCoordinates` returns `List<Path>` in input order; a missing non-optional library throws `MclhrException` with a message shaped like `library not found: group:artifact:version (file name ..., stores=...)`, where `stores=...` lists each store's description, the first thing to read when debugging. The CLI prints these messages in Chinese; match the ASCII parts such as `stores=`.
+- Coordinates accept three modifiers: `group:artifact:version[:classifier]`, `@<sha1>` verification, and `?optional` to skip a missing library. Parsing is done by `MclhrLibrary.parse`, which accepts three or four segments.
+- To resolve as much as possible and continue on misses, use `Mclhr.builder().allowMissing()`, or mark that specific library `?optional`. The former applies to every library, the latter to one.
+- `classpath` does not deduplicate or sort: resolving the same coordinate twice adds it twice. Deduplicate the coordinate list on the host side if that matters.
+- Store layouts are extensible: `MclhrStore` is a public SPI (`find`, `findPath`, `describe`), `MclhrStore.flat` and `MclhrStore.maven` are the built-in implementations, and a version-isolated instance store can implement its own and register it with `builder.store(customStore)`.
+- `MclhrResolver` is documented as thread-safe and reusable, so a single `Mclhr` instance can be shared across threads. `Mclhr.Builder` is not thread-safe and is meant for construction only.
+- Maven stores first look up relative paths such as `downloads.artifact.path` (`findPath`) and only fall back to coordinate derivation. That matters for Minecraft version JSON, where a few libraries' real paths differ from the derived ones.
+- `sha1` is verified only when supplied in a coordinate or manifest; a mismatch throws `SHA-1 mismatch: <path> (expected ..., actual ...)`. Without a hash nothing is verified, and nothing is cached.
+
+The command-line equivalent, handy for quick checks in scripts:
+
+```bash
+java -jar mclhr.jar resolve --store ./libraries \
+     --library org.example:engine:1.0
+java -jar mclhr.jar classpath --manifest mclhr.json --store ./libraries
+```
+
+`resolve` prints one absolute path per line; `classpath` prints one line joined by the platform separator. Both accept repeated `--store` in priority order.
+
+## 3. Example 2: generating a Minecraft launch plan
+
+`LaunchPlanner` turns an instance directory into a `LaunchPlan`. `LaunchRequest.Side` selects the side: the client requires an explicit version id, while the server prefers the installer-generated args file and falls back to version JSON only when there is none.
+
+```java
+import com.hibernet.mclhr.bus.DriverRegistry;
+import com.hibernet.mclhr.ext.minecraft.LaunchPlan;
+import com.hibernet.mclhr.ext.minecraft.LaunchPlanner;
+import com.hibernet.mclhr.ext.minecraft.LaunchRequest;
+import com.hibernet.mclhr.ext.minecraft.PlanResult;
+
+import java.nio.file.Path;
+import java.util.List;
+
+Path instance = Path.of("instances/forge-1.20.1");
+
+DriverRegistry drivers = DriverRegistry.load(List.of(Path.of("build/drivers")));
+// without an external driver directory: DriverRegistry.loadBundled()
+
+LaunchPlanner planner = new LaunchPlanner(instance, drivers);
+LaunchRequest request = new LaunchRequest()
+        .versionId("1.20.1-forge-47.4.29")
+        .side(LaunchRequest.Side.SERVER)
+        .addModDirectory(Path.of("D:/shared-mods"))
+        .addProgramArg("nogui")
+        .feature("has_custom_resolution", false)
+        .checkIntegrity(true)
+        .deepCheck(false);
+
+PlanResult result = planner.planDetailed(request);
+result.warnings().forEach(warning -> System.err.println("[warn] " + warning));
+
+LaunchPlan plan = result.plan();
+List<String> command = plan.command(Path.of(javaExecutable));
+String argFile = plan.argFileText();        // feed directly to java @argfile.txt
+String describe = plan.describe();          // for manual inspection
+```
+
+Key points:
+
+- `planDetailed` and `plan` differ in one way: the former returns non-fatal warnings (unresolved placeholders, missing optional libraries, server plans derived from version JSON), the latter discards them. Production integrations should use `planDetailed` and log the warnings.
+- `LaunchPlan` is plain data: `jvmArgs`, `mainClass`, `programArgs`, `workingDirectory`, `classpath`, `modulePath`, `natives`. Whether to spawn a process, how to display it, and how to log are all host decisions.
+- With a `DriverRegistry` passed in, `ComposeLaunch` runs during planning: the Fabric driver swaps the server main class to `KnotServer` and adds `intermediary`, the Forge and NeoForge drivers add `libraryDirectory`, and NeoForge additionally expands extra mod directories into a `fml.modFolders` jar list.
+- `addModDirectory` is only an input; the driver translates it into a loader-accepted form. Forge has no equivalent property and the driver warns explicitly, in which case use `mc mods sync` from section 6 to materialize instead.
+- `checkIntegrity(true)` runs a product-level preflight right after planning and throws `McException` on failure; `deepCheck(true)` reads every entry for CRC verification, slower but more thorough.
+
+The server's two data paths deserve a separate note. The installer writes `win_args.txt` (or `unix_args.txt` on Linux and macOS) under `libraries/net/minecraftforge/forge/<ver>/` or `libraries/net/neoforged/neoforge/<ver>/`, containing the full set of `-p`, `--add-opens`, `-DlibraryDirectory`, `-DlegacyClassPath`, and the main class. `LaunchPlanner` splits it into arguments and absolutizes relative paths against the instance root, choosing the separator by file name (`unix_args.txt` uses a colon, everything else a semicolon). With several installed versions present, it sorts directory names and takes the last one, unless `--version` appears in one of those directory names, in which case that directory wins; an instance with two Forge generations therefore needs an explicit `--version`. Only when no args file exists does it fall back to version JSON and emit a `server: no args file found, deriving from version JSON (loader=...)` warning; with neither, it throws, and the message translates to `server launch needs --version: no versions/ and no installer-generated args file`.
+
+The command-line equivalent:
+
+```bash
+java -jar mclhr.jar mc plan --instance <instance-dir> --side server \
+     --print desc --out plan.txt
+```
+
+`--print` supports `command`, `argfile`, `bat`, `desc`, `json`, and `agent`; `--out` writes to a file, otherwise output goes to stdout, and warnings always go to stderr.
+
+## 4. Example 3: writing a custom driver
+
+A driver adapts one loader family's expected input shape. It implements `Driver`, subscribes operations in `mount`, and can only contribute data:
+
+```java
+package com.example.mclhr;
+
+import com.hibernet.mclhr.ld.Driver;
+import com.hibernet.mclhr.ld.DriverDescriptor;
+import com.hibernet.mclhr.ld.bus.ApplyJvm;
+import com.hibernet.mclhr.ld.bus.ComposeLaunch;
+import com.hibernet.mclhr.ld.bus.MclhrBus;
+import com.hibernet.mclhr.ld.data.ArtifactRef;
+
+import java.io.File;
+import java.nio.file.Path;
+
+public final class MyLoaderDriver implements Driver {
+
+    @Override
+    public DriverDescriptor descriptor() {
+        return DriverDescriptor.of("my-loader", "My Loader", "1.0.0", 100, "example loader");
+    }
+
+    @Override
+    public void mount(MclhrBus bus) {
+        bus.subscribe(ComposeLaunch.class, 100, (context, draft) -> {
+            if (context.input() == null
+                    || !context.input().mainClass().startsWith("com.example.loader")) {
+                return;
+            }
+            draft.mainClass("com.example.loader.ServerMain");
+            draft.property("my.loader.home", context.instanceRoot().toString());
+            draft.artifact(ArtifactRef.optional("com.example", "loader-runtime", "1.0"));
+            draft.note("my-loader contributed to planning");
+        });
+
+        bus.subscribe(ApplyJvm.class, 100, (context, draft) -> {
+            if (context.jvm() == null || context.jvm().modDirectories().isEmpty()) {
+                return;
+            }
+            draft.property("my.loader.extraMods", String.join(File.pathSeparator,
+                    context.jvm().modDirectories().stream().map(Path::toString).toList()));
+            draft.note("my-loader contributed to premain");
+        });
+    }
+}
+```
+
+Registration uses a service file, with no annotations or reflection:
+
+```text
+src/main/resources/META-INF/services/com.hibernet.mclhr.ld.Driver
+  com.example.mclhr.MyLoaderDriver
+```
+
+The build script's key rule is "compile against the contract only"; at runtime the parent loader of core provides it:
+
+```kotlin
+plugins { `java-library` }
+
+dependencies {
+    compileOnly(files("third_party/mclhr/build/mclhr.jar"))
+}
+
+java {
+    sourceCompatibility = JavaVersion.VERSION_17
+    targetCompatibility = JavaVersion.VERSION_17
+}
+
+tasks.jar {
+    archiveFileName.set("mclhr-driver-example.jar")
+}
+```
+
+A driver jar must **not** bundle ld-spi: each driver is loaded by a child-first class loader, and its own copy of the contract classes would not be the same type as the parent's `Driver`. Do not bundle any core classes either.
+
+Loading and inspecting:
+
+```bash
+java -jar mclhr.jar mc drivers --drivers build/drivers --verbose
+java -jar mclhr.jar mc plan --instance <instance-dir> --side server \
+     --drivers build/drivers --print desc
+```
+
+`mc drivers` prints `ID`, `VERSION`, `PRIORITY`, `SIZE`, `SHA256`, and `NAME / JAR`, ending with the total handler count. Typical failures (the CLI prints these in Chinese, so match the ASCII fragments): an unrelated jar in the directory yields `jar has no META-INF/services/com.hibernet.mclhr.ld.Driver: <jar>`; an `apiVersion` mismatch yields `driver <id> requires API <n>, current core is 1`; an id collision yields `duplicate driver id: <id> (<jar>)`.
+
+Subscription and dispatch semantics also shape how drivers are written:
+
+- All handlers for one operation run in ascending `(priority, driverId)` order and share one draft object; lower numbers run first, ties break by driver id, so behavior is reproducible without any implicit "registration order" rule.
+- Handlers only append or overwrite draft fields; they cannot veto other drivers' contributions or change execution order. To act only when you match, check at the start of the handler and return, which is exactly what the bundled drivers do.
+- If any handler throws `DriverException` or a runtime exception, the whole `dispatch` fails fast, and the message carries the driver id and operation id: `driver '<id>' failed in operation '<op>': ...`. Defensive checks (main class matches, directory exists) are therefore mandatory; skipping them takes down other drivers' launches too.
+- Drivers should only subscribe. The bus view technically exposes `dispatch`, but having a driver dispatch makes ownership and ordering unpredictable; do not use it.
+
+## 5. Example 4: Agent plans
+
+Agent mode suits cases where the command line is too long and the loader requires those arguments to be in place at JVM startup. Two steps:
+
+```bash
+# 1) generate AgentPlan JSON (fields: classpath, properties, opens, exports, context)
+java -jar mclhr.jar mc plan --instance <instance-dir> --side server \
+     --print agent --out plan.json
+
+# 2) the same jar is both CLI and agent
+java -javaagent:mclhr.jar=plan.json \
+     -p <module-jars> --add-modules ALL-MODULE-PATH \
+     cpw.mods.bootstraplauncher.BootstrapLauncher --launchTarget forgeserver nogui
+```
+
+If you would rather not write step two by hand, let `mc run --agent` do it: it generates the plan in a temporary directory and turns driver directories into system properties:
+
+```bash
+java -jar mclhr.jar mc run --instance <instance-dir> --side server \
+     --agent build/mclhr.jar --drivers build/drivers \
+     --java <java-17-exe> --extra-arg nogui \
+     --stop-on "Done (" --timeout 240
+```
+
+```mermaid
+sequenceDiagram
+    participant U as Caller
+    participant M as McCli plan
+    participant R as DriverRegistry
+    participant J as Game JVM
+    participant A as MclhrAgent
+    U->>M: mc plan --print agent
+    M->>R: load drivers and dispatch ComposeLaunch
+    R-->>M: main class, properties, extra artifacts
+    M-->>U: plan.json
+    U->>J: java -javaagent:mclhr.jar=plan.json plus module args
+    J->>A: premain reads the plan
+    A->>R: dispatch ApplyJvm
+    R-->>A: properties, classpath, opens, exports
+    A-->>J: applied and summarized
+```
+
+The boundary again: `-p` and `--add-modules` must stay on the command line because premain cannot change the module graph; the agent summary always goes to stderr with the `[mclhr-agent] ` prefix, shaped like `applied plan.json: classpath +56, properties 8, opens 2/2, exports 2/2`. Plan paths are absolute, so moving the instance requires regenerating the plan.
+
+A plan file is plain JSON worth inspecting by hand: top-level `classpath` is a string array, `properties` is a key-value object, and `opens` and `exports` are arrays of three-part objects (module, package, targets). To confirm an `--add-opens` really took effect, check the `opens` hit count in the `[mclhr-agent]` summary, then use `--verbose` so the agent prints `module/package -> targets (effective=true/false)` per entry. Note that `Instrumentation.redefineModule` takes reads, exports, opens, uses, provides in that order; swapping them shows up as "opens reported as applied, yet the loader still throws `InaccessibleObjectException`".
+
+## 6. Example 5: projecting external directories with `mc mods sync`
+
+Forge scans only `mods/`, while mods often live in shared directories. `ModCatalog` is a materialized view: it projects source directories into `mods/`, never modifies source files, never unpacks nested jars, and is idempotent.
+
+Configuration lives in the instance, and the command line can add more:
+
+```json
+{
+  "sources": [
+    { "path": "D:/shared-mods", "mode": "link", "priority": 100 },
+    { "path": "../mods-archive", "mode": "copy", "priority": 10 }
+  ]
+}
+```
+
+```bash
+# preview the plan without touching disk
+java -jar mclhr.jar mc mods sync --instance <instance-dir> \
+     --mod-dir D:/shared-mods --dry-run
+
+# project for real, deleting entries whose sources disappeared
+java -jar mclhr.jar mc mods sync --instance <instance-dir> \
+     --mod-dir D:/shared-mods --mode link --prune
+
+# make plan / run sync first, then launch as an ordinary instance
+java -jar mclhr.jar mc run --instance <instance-dir> --side server \
+     --mod-dir D:/shared-mods --materialize --extra-arg nogui
+```
+
+Each report entry has one action: `LINKED`, `COPIED`, `SYMLINKED`, `EXISTING`, `DUPLICATE_ID`, `NAME_COLLISION`, `STALE`, `REPLACED`, or `SKIPPED`. `NAME_COLLISION` and `SKIPPED` make `Report.ok()` false and the command exit 1; other conflicts (a duplicate modId, for instance) are recorded but do not fail. State lives in `.mclhr/materialized.json`, and `--prune` only removes files mclhr created whose hashes are unchanged; user-modified files are kept with a warning.
+
+Choosing a mode: `link` is the default, using hard links for zero-copy behavior and falling back to a copy across volumes or on filesystems that do not support them; `copy` is the safest when other tools may delete the sources; `symlink` usually needs developer mode or elevation on Windows and is a poor default. When the same source directory is named by both `mods.json` and `--mod-dir`, it is kept once (first occurrence wins), command-line directories default to priority 1000, and a higher `priority` value in `mods.json` projects earlier.
+
+## 7. Example 6: launching a server headlessly
+
+`mc run` is both a launcher and a headless verifier: it reads the child process output and forwards it verbatim, and on a `--stop-on` match writes `stop` to stdin (retried every 2 to 3 seconds, up to 10 times), which is closer to a real launch than `timeout` or a hard kill.
+
+```bash
+java -jar mclhr.jar mc run --instance <instance-dir> --side server \
+     --version fabric-loader-0.20.1-26.3 \
+     --java <java-25-exe> \
+     --drivers build/drivers \
+     --mod-dir D:/shared-mods \
+     --extra-arg nogui --stop-on "[MCLHR-TEST] jij-nested ok" --timeout 240
+```
+
+Exit code semantics: 0 when a stop marker was matched; otherwise the child process exit code; 130 when the wait for the child process is interrupted; argument or planning failures are handled as `McException` and surface as 2. Before launch it prints one `[mclhr]` line with the full command, so you can copy it out and reproduce the run standalone.
+
+Common switches: `--no-check` skips the preflight before launch, `--deep` enables full CRC verification, `--no-stop` only records a marker hit without sending `stop` (for runs that should keep going), and `--timeout` is in seconds with a default of 180.
+
+Output handling has two more details: the child's stderr is redirected into stdout and forwarded line by line to the current process stdout, so host-side log redirection loses nothing; the timeout watchdog force-kills the process, so output may end mid-line, and a failure diagnosis should rely on the last complete line. Prefer pure-ASCII `--stop-on` markers such as `Done (` or `[MCLHR-TEST]`, which are unaffected by the server's log language setting.
+
+## 8. Example 7: integrity checks
+
+The preflight makes product-level judgments only: exists, readable, not corrupt, declared classes found, no duplicate classes on the classpath. It does not solve dependencies, decide sides, or check mod id conflicts.
+
+```bash
+java -jar mclhr.jar mc check --instance <instance-dir> --side server --deep
+```
+
+The command prints a summary shaped like `integrity check: N jars, M classes, K duplicates, E errors, W warnings`, then one line per issue with `[ERROR]` or `[WARN]` plus the kind; it exits 1 when there are errors. Code can consume the structured result directly:
+
+```java
+import com.hibernet.mclhr.check.CheckRequest;
+import com.hibernet.mclhr.check.IntegrityChecker;
+import com.hibernet.mclhr.check.IntegrityReport;
+
+IntegrityReport report = IntegrityChecker.check(new CheckRequest(
+        plan.classpath(),
+        plan.modulePath(),
+        plan.natives().stream().map(nativeJar -> nativeJar.jar()).toList(),
+        plan.mainClass(),
+        List.of(),
+        true));
+
+System.out.print(report.describe());
+if (!report.ok()) {
+    report.errors().forEach(issue ->
+            System.err.println(issue.kind() + ": " + issue.message()));
+}
+```
+
+Kinds cover `missing-jar`, `corrupt-jar`, `duplicate-class`, `main-class`, `service-impl`, `missing-module-path`, `corrupt-module-path`, `corrupt-entry`, and `service-read`. `service-impl` is only a warning because loaders often ship CLI-only providers in dependencies that are not installed. `duplicate-class` compares only within the classpath; platform-classified jars, `META-INF/versions/*`, and the module path are excluded. The report text itself is printed in Chinese by the CLI; parse the kinds, which are ASCII.
+
+Module path and natives entries get existence and readability checks only, and do not participate in duplicate comparison. This is deliberately conservative: modular loader directories legitimately contain many same-named classes (platform variants, multi-release trees), and comparing them would drown out real problems, while natives are only read on extraction, so a full CRC up front buys little. A passing `mc check` therefore means the artifacts are intact, not that the game will start; dependency conflicts, side mismatches, duplicate mod ids, and version ranges remain the loader's call.
+
+## 9. Putting it into a pipeline
+
+| Step | Command or call | Expected result |
+| --- | --- | --- |
+| Resolve libraries | `Mclhr.resolveCoordinates` | Existing jar paths returned |
+| Generate a plan | `LaunchPlanner.planDetailed` | No errors, warnings logged |
+| Attach drivers | `DriverRegistry.load` | `mc drivers` lists them |
+| Generate an Agent plan | `mc plan --print agent` | `plan.json` written |
+| Materialize mods | `mc mods sync --prune` | Report has no conflicts |
+| Verify a launch | `mc run --stop-on` | Exit code 0, marker in the log |
+| Preflight artifacts | `mc check --deep` | Exit code 0 |
+
+The seven chains work standalone or combined: the least effort is `mc mods sync` plus `mc run --stop-on` plus `mc check --deep`; when your own launcher must control the process lifecycle, take a `LaunchPlan` from `LaunchPlanner` and spawn it yourself; when the command line must be as short as possible, use an Agent plan. For more signatures see [API](api), and for build and dependency boundaries see [Integration](integration).

@@ -1,6 +1,9 @@
 export default {
   index: '总览',
-  users: '用户 / 服务器管理员',
-  'pack-authors': '整合包作者',
-  developers: '开发者',
+  architecture: '架构介绍',
+  features: '功能介绍',
+  api: 'API',
+  abi: 'ABI',
+  integration: '库引入方式',
+  examples: '实例',
 }

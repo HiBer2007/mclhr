@@ -1,0 +1,307 @@
+---
+title: 库引入方式
+description: 以库或 Agent 方式引入 mclhr：JDK 17 前置条件、jar 结构、Gradle 文件依赖与组合构建、Java Agent、驱动放置与 ServiceLoader、shading 约束、日志桥接、classpath 与 module path 边界。
+audience: developers
+package: mclhr
+version: 2.2.0
+toc: true
+---
+
+mclhr 是 Java 库，也是 Java Agent。它不提供面向玩家的界面，也不替宿主做决定：宿主把库坐标、版本 JSON、安装器 args 交给它，它算清 classpath、模块路径、JVM 属性和启动参数，并在启动前做一次制品级预检。所以「引入 mclhr」实际上要回答四个工程问题：拿哪个 jar、怎么挂进构建、运行期由谁加载驱动、宿主的类加载与日志如何与它共存。
+
+这一页只讲接入。接口细节见 [API](api)，完整可运行片段见 [实例](examples)。
+
+## 一、前置条件与产物形态
+
+先确认三件事：
+
+- JDK 17+。`build.gradle.kts` 用 `options.release.set(17)`，`build.ps1` 用 `javac --release 17`；用 JDK 21 或 25 运行没有问题，但编译目标仍是 17，不要基于更高版本的 API 写宿主代码再去跑 mclhr。
+- 零第三方依赖。core 只依赖本仓库的 `mclhr-ld-spi` 工程，没有 Guava、Gson、SLF4J 的编译期依赖；日志对 SLF4J 只是运行期反射探测，探测不到就退回 stderr。
+- 协议是 LGPL-2.1（`LICENSE`）。以库方式链接不改变宿主协议；修改 mclhr 自身再分发时按 LGPL 处理。
+
+两条产物路径容易混：
+
+| 产物 | 生成方式 | 内容 |
+| --- | --- | --- |
+| `build/mclhr.jar` | `build.ps1` | 单文件 CLI + Agent，文件名不带版本号 |
+| `build/libs/mclhr-2.2.0.jar` | `./gradlew jar` | 内容同上，Gradle 按版本号命名 |
+| `build/drivers/mclhr-driver-*.jar` | `build.ps1` | 三个驱动，独立 jar |
+| `ld-spi/build/libs/mclhr-ld-spi-2.2.0.jar` | `./gradlew :ld-spi:jar` | 契约包，已内嵌进 core |
+
+core jar 的内部布局决定了它能怎么用：
+
+```text
+mclhr.jar
+├─ com/hibernet/mclhr/**             core：门面、解析、ext.minecraft、agent、CLI
+├─ com/hibernet/mclhr/ld/**          ld-spi：Driver / MclhrBus / DTO / MclhrLog（31 个 class）
+├─ mclhr/drivers/index.txt           内嵌驱动清单
+├─ mclhr/drivers/mclhr-driver-fabric.jar
+├─ mclhr/drivers/mclhr-driver-forge.jar
+├─ mclhr/drivers/mclhr-driver-neoforge.jar
+└─ META-INF/MANIFEST.MF
+```
+
+manifest 同时声明 CLI 与 Agent 两个入口：
+
+```text
+Main-Class: com.hibernet.mclhr.MclhrCli
+Premain-Class: com.hibernet.mclhr.agent.MclhrAgent
+Agent-Class: com.hibernet.mclhr.agent.MclhrAgent
+Can-Redefine-Modules: true
+Can-Retransform-Classes: true
+```
+
+两个容易踩的点：
+
+1. core jar 里**没有** `META-INF/services/com.hibernet.mclhr.ld.Driver`。服务声明在三个内嵌驱动 jar 内部；`DriverRegistry` 先把内层 jar 解压到临时目录，再逐个用独立类加载器加载。只把 core 的 class 摊平进宿主、却丢掉 `mclhr/drivers/` 资源，默认驱动就会消失，退化到内置 fallback。
+2. `mclhr.jar` 同时是 CLI 和 Agent，但两条路径对 classpath 的假设不同。CLI 要求 core 在系统类路径上；Agent 场景下 core 由 `-javaagent` 自身加载，游戏 classpath 里可以完全没有 mclhr。
+
+单文件形态的代价是体积：core 里同时有 ld-spi 的 31 个 class 和三个内嵌驱动 jar，宿主如果只做库解析，用不到 `ext.minecraft` 与 agent 也照旧全部带上。这是有意的取舍——维护一个 jar 比维护「精简版 core、完整版 agent」两套产物更不容易出错。真要裁剪，按包名排除（例如排除 `com.hibernet.mclhr.ext.minecraft.*`）而不是去重打包内层驱动，后者会破坏第五节的隔离前提。
+
+```mermaid
+flowchart TB
+    subgraph Host["宿主工程"]
+        Code["宿主代码"]
+        Fat["宿主 fat jar 或 Agent jar"]
+    end
+    Core["mclhr.jar：core 与内嵌 ld-spi"]
+    Bundled["mclhr/drivers：内嵌驱动 jar"]
+    External["外部驱动目录"]
+    Contract["契约包 com.hibernet.mclhr.ld"]
+    Code -->|"编译期引用"| Core
+    Fat -->|"zipTree 解包"| Core
+    Core -->|"默认加载"| Bundled
+    External -->|"优先于内嵌"| Contract
+    Bundled -->|"ServiceLoader 发现"| Contract
+    Core --> Contract
+```
+
+## 二、Gradle：文件依赖、组合构建、源码
+
+**文件依赖**最适合「宿主只想要一个 jar」：
+
+```kotlin
+// build.gradle.kts
+dependencies {
+    // 单文件依赖：core + 内嵌 ld-spi + 内嵌驱动
+    implementation(files("third_party/mclhr/build/mclhr.jar"))
+}
+```
+
+`implementation(files(...))` 不传递任何依赖，也不需要传递，因为 core jar 已经内嵌了契约包与驱动。编译期能看到的类和运行期完全一致。若宿主只想在编译期看到驱动 API、不想把 mclhr 带进运行期，就改用 `compileOnly(files(...))`；但驱动运行期必须有同版本的 ld-spi 契约，否则连 `Driver` 接口都找不到。
+
+文件依赖的路径建议写成相对工程根目录的字符串，或者用 `layout.projectDirectory` 拼绝对路径；不要写死某台机器上的绝对路径，否则 CI 上第一步就失败。另外 `files(...)` 不参与 Gradle 的依赖冲突解析，宿主若同时用别的方式引入 mclhr，重复的类不会被自动去重，构建期表现为 `duplicate class` 告警，运行期则是哪份先加载用哪份。
+
+**组合构建**适合「mclhr 以子模块检出、和宿主一起编译」：
+
+```kotlin
+// settings.gradle.kts（宿主工程）
+includeBuild("third_party/mclhr")
+```
+
+```kotlin
+// build.gradle.kts（宿主工程）
+dependencies {
+    implementation("com.hibernet:mclhr:2.2.0")
+}
+```
+
+`includeBuild` 之后，Gradle 会把 `com.hibernet:mclhr:2.2.0` 替换成本地源码工程，`group` 和 `version` 正好是 `mclhr/build.gradle.kts` 里声明的 `com.hibernet` 与 `2.2.0`。改源码即时生效，不需要先 install 到本地仓库。本工作区的 `agent/` 模块就是这么接的：`settings.gradle.kts` 里 `includeBuild("../third_party/mclhr")`，`build.gradle.kts` 里 `implementation("com.hibernet:mclhr:2.2.0")`。注意这是组合构建的替换行为，不能当成「构件已经发布」的证据。
+
+**源码引入**适合要把 mclhr 编进自己的构建、又不愿意引入组合构建的项目。必须同时加两个 source root：
+
+```kotlin
+sourceSets.main {
+    java.srcDir("third_party/mclhr/src/main/java")
+    java.srcDir("third_party/mclhr/ld-spi/src/main/java")
+}
+```
+
+只加 core 的 `src` 会缺 `com.hibernet.mclhr.ld.*`，因为 `DriverRegistry`、`AgentPlan`、`LaunchPlanner` 都引用契约包；只加 ld-spi 则只有接口没有实现。源码方式还有一项手工活：`mclhr/drivers/*.jar` 与 `index.txt` 是资源而不是 Java 文件，不会被 `srcDir` 自动复制，需要自己配 `resources` 或 `processResources`。不复制也能跑，只是没有默认驱动，必须显式给 `--drivers`，或者接受 `--no-drivers` 的内置 fallback。
+
+## 三、Maven：当前没有可用的远程坐标
+
+必须说清楚：**这个仓库没有配置发布**。根工程、`ld-spi`、`drivers/*` 的构建脚本里都没有 `maven-publish`，也没有 `publishing` 块、签名或 POM 定制，仓库里也没有指向任何 Maven 仓的地址。由此可以得出三条结论：
+
+- 不存在 `com.hibernet:mclhr:2.2.0` 的 Maven Central 构件，文档里也不应该出现「从中央仓依赖」这种写法；
+- 不要在 `pom.xml` 里写这个坐标然后期待解析成功，它只在组合构建里成立；
+- 需要远程坐标时，得由接入方自己给 mclhr 加发布配置，再发到私有仓或自建仓。
+
+Maven 工程现实可行的做法只有「本地安装」：
+
+```bash
+mvn install:install-file \
+  -Dfile=third_party/mclhr/build/mclhr.jar \
+  -DgroupId=com.hibernet -DartifactId=mclhr \
+  -Dversion=2.2.0 -Dpackaging=jar
+```
+
+装进本机 `~/.m2` 后，`pom.xml` 里写 `com.hibernet:mclhr:2.2.0` 才能解析。这只是本机或 CI 的私有安装，不是发布，换一台机器就要再装一次。若团队确实需要可复现的远程坐标，正确顺序是：给 mclhr 加 `maven-publish` 插件（`java-library` 已经 `withSourcesJar()`，POM 能自动生成）→ 发布到私有仓 → 接入方在那里取。注意 `mclhr.jar` 已经内嵌 ld-spi 与驱动，POM 里不需要、也不应该再声明 `mclhr-ld-spi` 依赖，否则运行期会出现两份契约包。
+
+如果 IDE 里还需要跳转源码，把 `mclhr-2.2.0-sources.jar` 一并装上；它不包含 ld-spi 的源码，ld-spi 的源码在 `ld-spi/build/libs/mclhr-ld-spi-2.2.0-sources.jar` 里。
+
+## 四、Java Agent 模式
+
+Agent 模式的价值是把「两百多个 `-D`、`--add-opens`、`--add-exports`、`-cp`」折叠成一份 JSON 计划，由 premain 在 JVM 启动早期原子地应用。先生成计划：
+
+```bash
+java -jar mclhr.jar mc plan \
+  --instance <instance-dir> --side server \
+  --print agent --out plan.json
+```
+
+再让同一个 jar 以 agent 身份进入游戏 JVM：
+
+```bash
+java -javaagent:mclhr.jar=plan.json \
+  -p <module-jars> --add-modules ALL-MODULE-PATH \
+  cpw.mods.bootstraplauncher.BootstrapLauncher --launchTarget forgeserver nogui
+```
+
+premain 的动作顺序是固定的：读取计划（`=` 后的路径，缺省回退到 `-Dmclhr.agent.plan=<path>`）→ 驱动可用时派发 `ApplyJvm` 并把贡献合并进计划 → `System.setProperty` 应用属性 → `appendToSystemClassLoaderSearch` 追加 jar 并改写 `java.class.path` → `Instrumentation.redefineModule` 应用 opens 与 exports → 打印一行汇总。
+
+```text
+[mclhr-agent] 已应用 plan.json：classpath +56，属性 8，opens 2/2，exports 2/2
+```
+
+计划是可以落盘的中间产物：它只包含路径、属性与模块访问声明，不含任何类加载行为，因此适合放进日志、附到问题报告，或者在没有 mclhr 的环境里人工核对。注意计划里的路径是生成时的绝对路径，实例目录搬家后必须重新生成，否则 classpath 会整体落空，而 agent 只会逐条打印「jar 不存在，跳过」。
+
+几个必须知道的边界：
+
+- 计划 JSON 的字段是 `classpath`、`properties`、`opens`、`exports`、`verbose`，以及给驱动用的上下文 `instanceRoot`、`versionId`、`side`、`mainClass`、`modDirectories`。`opens` 与 `exports` 的每一项是 `source`、`package`、`targets` 三段。
+- **模块参数不能搬进 agent**。`-p`、`--add-modules` 必须在命令行上，因为 premain 执行时模块图已经定型。`mc run --agent` 因此只保留 `-p`、`--module-path`、`--add-modules`、`--enable-native-access` 四类参数，其余全部交给计划。
+- agent 只做「把启动器算好的结果塞进 JVM」，不做字节码变换。宿主已有字节码 agent 时可以串联：多个 `-javaagent` 按声明顺序执行，mclhr 先应用计划、后续 agent 再做 transform。
+- 没有计划文件时 agent 不报错，只打印「没有提供计划文件，agent 空闲」；计划读不出来也只打印错误并继续，避免把游戏启动变成硬失败。
+- `java.class.path` 是追加而不是覆盖：已存在的条目跳过，不存在的 jar 打印告警后跳过。
+
+```mermaid
+sequenceDiagram
+    participant L as 启动器进程
+    participant P as McCli plan
+    participant J as 游戏 JVM
+    participant A as MclhrAgent
+    participant D as 驱动 ApplyJvm
+    L->>P: mc plan --print agent --out plan.json
+    P-->>L: AgentPlan JSON
+    L->>J: java -javaagent:mclhr.jar=plan.json 加模块参数
+    J->>A: premain 读取计划
+    A->>D: dispatch ApplyJvm
+    D-->>A: 属性、classpath、opens、exports
+    A->>J: setProperty、追加 classpath、redefineModule
+    J-->>L: [mclhr-agent] 已应用
+```
+
+## 五、驱动放置、发现与 ServiceLoader
+
+驱动是独立 jar，运行时由 core 加载。查找顺序即优先级：
+
+| 顺序 | 来源 | 关闭方式 |
+| --- | --- | --- |
+| 1 | `--drivers <dir>`，CLI 可重复 | 不传即可 |
+| 2 | `<instance>/.mclhr/drivers` | 删除目录 |
+| 3 | core jar 内嵌 `mclhr/drivers/*.jar` | `--no-drivers` |
+| 4 | 内置 fallback（旧代码路径） | 默认不会走到 |
+
+Agent 侧没有 CLI，用系统属性表达同样的选择：`-Dmclhr.drivers=<dir1;dir2>` 指定目录，`-Dmclhr.noDrivers=true` 关闭驱动。`mc run --agent` 会自动把显式 `--drivers` 或实例目录下的 `.mclhr/drivers` 转成 `-Dmclhr.drivers`。
+
+发现规则是：目录下**所有** `*.jar` 都会被尝试，每个 jar 通过服务声明提供实现。
+
+```text
+META-INF/services/com.hibernet.mclhr.ld.Driver
+  com.example.mclhr.MyLoaderDriver
+```
+
+由此带来三条实践约束：驱动目录里不要放无关 jar（每个 jar 都会被当作驱动打开，缺服务声明直接报错）；一个 jar 可以声明多个驱动，但 id 不能重复；目录按 `--drivers` 的出现顺序扫描，同层内按文件名排序，行为可复现。
+
+三条硬校验，任意一条失败都会让整次加载失败，异常原文可直接用于排障：
+
+| 校验 | 失败信息 |
+| --- | --- |
+| 必须有服务声明 | `jar 中没有 META-INF/services/com.hibernet.mclhr.ld.Driver: <jar>` |
+| API 版本必须等于 `Ld.API_VERSION`，当前为 1 | `驱动 <id> 需要 API <n>，当前 core 是 1` |
+| id 在注册表内唯一 | `重复的驱动 id: <id>（<jar>）` |
+
+驱动目录的扫描是「一次性、无缓存」的：每次 `mc plan`、`mc run`、`mc drivers` 都会重新扫描并重新挂载，所以替换驱动 jar 不需要重启宿主进程，重新执行命令即可。反过来说，长驻进程如果在启动时创建了 `DriverRegistry`，之后往目录里加驱动不会生效，必须重新加载注册表。
+
+隔离语义决定了驱动的依赖规则：
+
+- 每个驱动一个 child-first 的 `URLClassLoader`，父加载器只放行 `com.hibernet.mclhr.ld.*` 与 JDK 包（`java`、`javax`、`jdk`、`sun`、`com.sun`、`org.w3c`、`org.xml`、`org.ietf`）。
+- 驱动**不要**把 ld-spi 打进自己的 jar。子加载器会优先加载自己那份 `Driver`，于是它与父加载器的契约不是同一个类型，ServiceLoader 会失败或抛类型转换异常。本仓库的驱动构建用 `compileOnly(project(":ld-spi"))`，原因就在这里。
+- 驱动之间不共享静态状态，贡献对象只能是 ld-spi 里的类型。
+- 驱动只能订阅处理器、贡献数据或抛 `DriverException`，不能否决、不能替换流程、不能跳过其它驱动。
+
+驱动清单可以校验：`mc drivers --write-hashes <file>` 生成 `sha256  jar 名`（与 `sha256sum` 一致），`mc drivers --verify <file>` 逐项输出 `OK`、`MISMATCH`、`MISSING`、`EXTRA`，有失败时退出码为 1。它防的是「驱动目录被悄悄换掉」，不是密码学意义上的签名验证。
+
+## 六、shading 与 relocation 约束
+
+把 mclhr 编进宿主 fat jar 是允许的。本工作区的 `agent` 模块就是直接解包：
+
+```kotlin
+tasks.jar {
+    from({
+        configurations.runtimeClasspath.get()
+            .filter { it.name.startsWith("mclhr-") }
+            .map { zipTree(it) }
+    })
+    duplicatesStrategy = DuplicatesStrategy.EXCLUDE
+    exclude("META-INF/*.RSA", "META-INF/*.SF", "META-INF/*.DSA")
+}
+```
+
+但四条线不能碰：
+
+1. **`com.hibernet.mclhr.ld.*` 不要重定位**。驱动是在子加载器里运行的既有字节码，按原名引用 `Driver`、`MclhrBus`、`LaunchDraft`；父加载器只放行这个包。改了包名，驱动看到的契约与 core 就不是同一个类。
+2. **`mclhr/drivers/*.jar` 与 `index.txt` 要原样保留，并保持嵌套 jar 形态**。`DriverRegistry` 依赖 `/mclhr/drivers/index.txt` 定位内嵌驱动，再把内层 jar 解压到临时目录。如果把内层 jar 解包摊平，驱动类会与 core 混进同一个加载器，隔离与版本检查全部失效。
+3. **`META-INF/services/com.hibernet.mclhr.ld.Driver` 不要合并成一份**。内层驱动 jar 各自带一份声明；合并会把三个驱动的实现写进同一个文件，指向不同加载器里的同名类。
+4. **manifest 属性要跟着改**。若确实要重定位 core 包（`com.hibernet.mclhr` 除 `.ld` 外的部分），`Main-Class`、`Premain-Class`、`Agent-Class` 必须同步改成新名，否则 `-jar` 与 `-javaagent` 都找不到入口；`-Dmclhr.*` 与 `mclhr.log.level` 这类属性名不受影响。
+
+另外两条工程习惯：fat jar 里排除 `META-INF/*.SF`、`*.RSA`、`*.DSA`，因为被重新打包的签名不再可信；设置 `duplicatesStrategy = DuplicatesStrategy.EXCLUDE`，避免把 JDK 里已有的类重复写进产物。
+
+## 七、日志桥接
+
+mclhr 自带 `MclhrLog`，日志器接口是 `MclhrLogger`，支持 SLF4J 风格的 `{}` 占位符。解析顺序是三级：
+
+1. 宿主用 `MclhrLog.setSink(LogSink)` 安装的出口；
+2. classpath 上有 SLF4J 时反射桥接（Minecraft 环境通常带 `log4j-slf4j2-impl`）；
+3. 都没有时退化到内置 stderr 输出。
+
+接管只需要一个 lambda：
+
+```java
+MclhrLog.setSink((name, level, message, error) ->
+        hostLogger.log(toHostLevel(level), "[" + name + "] " + message, error));
+```
+
+`LogSink` 的签名是 `log(String loggerName, LogLevel level, String message, Throwable error)`，级别枚举是 `LogLevel` 的 `TRACE`、`DEBUG`、`INFO`、`WARN`、`ERROR`、`OFF`。两条实践建议：
+
+- **尽早安装**。sink 是懒解析的，第一次真正写日志时就固定下来；在解析任何库之前 `setSink`，才能保证扫描、加载、校验的日志都进宿主日志框架。
+- **不要拿 stdout 当日志通道**。Agent 阶段 stdout 属于游戏进程；mclhr 的 agent 汇总固定写 stderr，前缀是 `[mclhr-agent] `，驱动里的日志走 `context.logger()` 或 `MclhrLog.get(...)`。
+
+级别用系统属性控制：`-Dmclhr.log.level=DEBUG`，取值 `TRACE|DEBUG|INFO|WARN|ERROR|OFF`，默认 `INFO`；代码里也可以 `MclhrLog.setLevel(LogLevel.DEBUG)`。`mc --verbose` 等价于把级别调到 `DEBUG`。设计约束是「不允许既不报错也不输出」：扫描与加载路径在 DEBUG 逐项、INFO 汇总。
+
+## 八、classpath 还是 module path
+
+结论只有一句：**mclhr 只能放 classpath**。
+
+- mclhr 没有 `module-info.java`，也没有 `Automatic-Module-Name`，它是按 classpath 语义编译和测试的普通 jar。
+- 放进 `--module-path` 或 `-p` 会让它成为 automatic module，契约包进入命名模块；而驱动隔离依赖「父加载器把 `com.hibernet.mclhr.ld.*` 暴露给子加载器」这一 classpath 假设，服务发现也会因为模块层不同而失效。
+- Agent 的 `appendToSystemClassLoaderSearch` 只扩展系统类加载器。宿主如果用自定义类加载器组织自己的类，需要自己在宿主侧注入 jar，或者用 `MclhrLoader.JarConsumer` 把解析结果交给宿主自己的加载器——mclhr 只负责解析，注入方式由宿主决定。
+- `LaunchPlan.modulePath()` 是**游戏 JVM** 的模块路径（Forge 1.17 之后的 Bootstraplauncher 用），与 mclhr 自身的类路径无关，两者不要混为一谈。
+
+如果宿主本身是 JPMS 应用，把 mclhr 放在 classpath 上、通过 `--add-reads` 或 unnamed module 使用即可。不要给 mclhr 补 `module-info` 再放模块路径：驱动与 Agent 都没有按命名模块验证过。
+
+还有一个常见误区：以为把 mclhr 放到游戏模块路径上，驱动就能访问游戏的模块。事实相反，驱动只需要契约包与只读 DTO；模块可见性由游戏自己的启动参数决定，mclhr 不会也不应该替游戏决定 `--add-opens`，这些参数由 `LaunchPlan` 或 Agent 计划原样携带。
+
+## 九、接入检查清单
+
+| 检查项 | 期望 | 失败时的现象 |
+| --- | --- | --- |
+| JDK 版本 | 编译目标 17，运行 17 以上 | `UnsupportedClassVersionError` |
+| jar 形态 | core 与 ld-spi 来自同一个 jar | `NoSuchMethodError` 或类转换异常 |
+| 驱动来源 | 显式目录、实例目录、内嵌三者之一 | 日志无「驱动已挂载」 |
+| 服务声明 | 每个驱动 jar 都有 `META-INF/services/...` | 加载时抛驱动注册异常 |
+| Agent 计划 | `plan.json` 与当前实例匹配 | premain 报告 classpath +0 |
+| 模块参数 | `-p`、`--add-modules` 留在命令行 | 启动即报模块找不到 |
+| 日志出口 | `setSink` 早于首次解析 | 早期日志落到 stderr |
+
+接入完成后的边界仍然要说清楚：mclhr 不做下载、不做传递依赖求解、不做 remap 与 Mixin 应用、不接管加载器内部的类加载。它只保证「交给加载器的那份输入是完整、可读、不重复的」。需要更多实现细节时，从 [API](api) 看类与签名，从 [实例](examples) 看完整调用链。

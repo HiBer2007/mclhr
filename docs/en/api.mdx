@@ -1,0 +1,542 @@
+---
+title: mclhr API
+description: The source-level Java API of mclhr: the Mclhr facade, library resolution, Minecraft launch plans, driver registration, mod sync and integrity checks, agent plans and logging.
+audience: developers
+package: mclhr
+version: 2.2.0
+toc: true
+---
+
+This page is for **integrators that use mclhr as a library**: launchers, build scripts, test harnesses, and any other JVM program that embeds mclhr. It covers source-level usage only: which classes to import, in what order to call them, what shape the returned objects have, and which exception a failure throws. The binary-level contract (how driver jars are loaded, the details of `DriverClassLoader` and ServiceLoader, what counts as a breaking change) lives on the [ABI](abi) page; driver authors should read that page first.
+
+mclhr provides no player-facing features and no downloader or dependency solver: it is responsible for **coordinates to files**, **version JSON / installer args to a launch plan**, and **delegating loader differences to drivers**. Class loading, remapping, Mixin and per-mod patches belong to the loader itself.
+
+That boundary shapes the API: the library layer knows only coordinates and stores, the Minecraft layer knows only version metadata and launch contracts, and the loader layer contributes data through the `mclhr-ld-spi` bus. There are no reverse dependencies between the three, so you can use only the core for library resolution, or implement a driver without touching `ext.minecraft`.
+
+```mermaid
+flowchart LR
+    H["Host: launcher / tooling"] --> A["Mclhr facade<br/>library resolution"]
+    H --> B["LaunchPlanner<br/>launch plan"]
+    H --> C["DriverRegistry<br/>drivers and bus"]
+    H --> D["ModCatalog / IntegrityChecker<br/>materialize and preflight"]
+    H --> E["AgentPlan / MclhrLog<br/>agent and logging"]
+    A --> R["MclhrResolver + MclhrStore"]
+    B --> P["LaunchPlan (plain data)"]
+    C --> S["mclhr-ld-spi contract"]
+    B --> S
+```
+
+## 1. Dependencies and entry points
+
+Three artifacts, each with a clear job:
+
+| Artifact | Default coordinate | Contents | Who depends on it |
+| --- | --- | --- | --- |
+| `mclhr` | `com.hibernet:mclhr:2.2.0` | Facade, resolver, `ext.minecraft`, `agent`, driver registry, integrity checks | Integrators |
+| `mclhr-ld-spi` | `com.hibernet:mclhr-ld-spi:2.2.0` | `Driver`, bus, DTOs, logging API | Driver authors (`compileOnly`) |
+| Driver jars | `com.hibernet:mclhr-driver-fabric:2.2.0` and siblings | Adapter for one loader family | Usually not a direct dependency |
+
+The core `jar` task **embeds** the `mclhr-ld-spi` classes into `mclhr-2.2.0.jar` and places the three drivers under `mclhr/drivers/`. So depending on the core alone gives you every `com.hibernet.mclhr.ld.*` type. Do not put `mclhr-ld-spi` and the core on the same classpath: each class would exist twice and `IntegrityChecker` would report them as `duplicate-class`.
+
+```kotlin
+dependencies {
+    // Integrators: the core is enough (ld-spi is embedded)
+    implementation("com.hibernet:mclhr:2.2.0")
+
+    // Driver authors: compile-time contract only, never packaged into the driver jar
+    compileOnly("com.hibernet:mclhr-ld-spi:2.2.0")
+}
+```
+
+The coordinates are just the Gradle `group:name:version` derivation; the repository contains no publishing plugin, so which repository you pull from is up to the consumer. The runtime requires JDK 17 or newer, and mclhr itself has no third-party dependencies.
+
+## 2. The `Mclhr` facade: coordinates to files
+
+`Mclhr` is the main entry point for library resolution and holds an `MclhrResolver` internally. It can only be constructed through `Mclhr.builder()`:
+
+```java
+import com.hibernet.mclhr.Mclhr;
+import com.hibernet.mclhr.MclhrManifest;
+
+import java.nio.file.Path;
+import java.util.List;
+
+Mclhr mclhr = Mclhr.builder()
+        .store(Path.of("instance-libraries"))        // flat store, highest priority
+        .maven(Path.of("instance", "libraries"))     // Maven store, next in priority
+        .store(Path.of("shared-libraries"))          // another flat store
+        .build();
+
+List<Path> jars = mclhr.resolveCoordinates(List.of(
+        "org.example:engine:1.0",
+        "org.openjfx:javafx-base:17.0.13:win"));
+
+String classpath = mclhr.classpath(MclhrManifest.parse(json));
+```
+
+Builder methods (order is priority; the first store that hits wins):
+
+| Method | Description |
+| --- | --- |
+| `Builder store(Path store)` | Appends a flat store (`MclhrStore.flat`); `null` is ignored |
+| `Builder store(MclhrStore store)` | Appends a store with any layout; `null` is ignored |
+| `Builder maven(Path root)` | Appends a Maven-layout store (`MclhrStore.maven`) |
+| `Builder stores(List<Path> stores)` | Appends several flat stores in order |
+| `Builder storesOf(List<MclhrStore> stores)` | Appends several custom stores in order |
+| `Builder allowMissing()` | Missing libraries resolve to `null` instead of throwing |
+| `Mclhr build()` | Builds the `MclhrResolver` and returns the facade |
+
+The facade itself:
+
+| Method | Returns | Behaviour |
+| --- | --- | --- |
+| `MclhrResolver resolver()` | `MclhrResolver` | Exposes the underlying resolver (thread-safe, reusable) |
+| `List<Path> resolve(MclhrManifest)` | Jars for all libraries | Expanded in module declaration order, `null` skipped |
+| `List<Path> resolveModule(MclhrManifest, String)` | Jars of one module | Empty list when the module is absent |
+| `List<Path> resolveLibraries(List<MclhrLibrary>)` | Jar list | Resolves coordinate objects directly |
+| `List<Path> resolveCoordinates(List<String>)` | Jar list | Parses each item with `MclhrLibrary.parse`, then resolves |
+| `Path resolveCoordinate(String)` | A single jar | `null` when missing and skipping is allowed |
+| `String classpath(MclhrManifest)` | Classpath string | Joined with `File.pathSeparator` |
+| `String classpath(MclhrManifest, String separator)` | Classpath string | Custom separator, useful for deterministic tests |
+
+Resolution has exactly three rules worth remembering:
+
+1. **Stores are searched in order**; each store only answers whether it has the file.
+2. When a coordinate declares `sha1`, the file is **hashed and compared** and a mismatch fails immediately.
+3. On a miss, `optional()` and `allowMissing()` decide: if either is true the entry is skipped, otherwise `MclhrException` is thrown.
+
+```mermaid
+flowchart TB
+    A["resolve / resolveCoordinates"] --> B["Iterate stores in priority order"]
+    B --> C{"store.find hit"}
+    C -->|"no"| D{"Another store left"}
+    D -->|"yes"| B
+    D -->|"no"| E{"optional or allowMissing"}
+    E -->|"yes"| F["Return null, resolveAll skips the entry"]
+    E -->|"no"| G["Throw MclhrException: library not found"]
+    C -->|"yes"| H{"Coordinate declares sha1"}
+    H -->|"no"| I["Return Path"]
+    H -->|"yes"| J{"SHA-1 matches"}
+    J -->|"yes"| I
+    J -->|"no"| K["Throw MclhrException: SHA-1 mismatch"]
+```
+
+## 3. Manifests, coordinates and custom stores
+
+`MclhrManifest.parse(String)` accepts exactly two top-level shapes:
+
+```json
+{
+  "modules": [
+    {
+      "id": "game",
+      "libraries": [
+        { "group": "org.example", "artifact": "engine", "version": "1.0" },
+        { "group": "org.openjfx", "artifact": "javafx-base", "version": "17.0.13",
+          "classifier": "win", "sha1": "0123456789abcdef0123456789abcdef01234567" }
+      ]
+    }
+  ]
+}
+```
+
+- With `modules`, libraries are resolved per module; `id` defaults to `default`.
+- With only `libraries`, the whole file is one module named `default`.
+- Neither, or a root that is not an object, throws `MclhrException`.
+- `modules[].optional` is currently **parsed and stored only**; the resolver does not skip a module because of it.
+
+The manifest surface is small on purpose: `modules()` returns an immutable module list, `libraries()` flattens every library in declaration order, `libraries(String moduleId)` returns one module (empty list when absent), and the static `parse(String json)` deserializes. `MclhrModule` is the record `MclhrModule(String id, List<MclhrLibrary> libraries, boolean optional)`; it copies the library list on construction, so mutating a list you passed in does not affect resolution.
+
+The coordinate grammar is defined by `MclhrLibrary.parse(String)`:
+
+```text
+group:artifact:version[:classifier][?optional][@sha1]
+```
+
+The fields map one-to-one to JSON keys: `classifier` affects the flat file name (a `-win` suffix) and the Maven path; `sha1` is 40 hex characters; `optional` lets a miss be skipped. Note the parse order: `@sha1` is split off **first**, then `?optional` is recognized, so `?optional` must come before `@`. Writing `group:artifact:version@sha1?optional` makes the whole `sha1?optional` string the hash, which can never verify.
+
+| Helper | Purpose |
+| --- | --- |
+| `MclhrLibrary.coordinate()` | Rebuilds `group:artifact:version[:classifier]` |
+| `MclhrLibrary.fileName()` | Flat file name, dots in `group` become underscores |
+| `MclhrLibrary.mavenPath()` | Maven relative path, used by `MavenStore` |
+
+Two stores ship in the box. The interface has three methods, the third optional:
+
+```java
+public interface MclhrStore {
+    Path find(MclhrLibrary library);                 // null when not found
+    default Path findPath(String relativePath) { return null; }
+    String describe();                               // used in error messages and logs
+}
+```
+
+`FlatStore` looks for `group_artifact_version[-classifier].jar`; `MavenStore` looks for `group/path/artifact/version/artifact-version[-classifier].jar` and implements `findPath` to support the few libraries whose `downloads.artifact.path` in the version JSON disagrees with the coordinate derivation. A custom store only has to be stateless or thread-safe:
+
+```java
+public final class InstanceStore implements MclhrStore {
+    private final Path root;
+
+    public InstanceStore(Path root) {
+        this.root = root;
+    }
+
+    @Override
+    public Path find(MclhrLibrary library) {
+        Path candidate = root.resolve(library.mavenPath());
+        return java.nio.file.Files.isRegularFile(candidate) ? candidate : null;
+    }
+
+    @Override
+    public String describe() {
+        return "instance(" + root + ")";
+    }
+}
+```
+
+Mixing layouts is normal: an instance `libraries/` directory uses a Maven store while the launcher's own shared libraries use a flat store, and the call order decides which one hits first. Putting the instance store first makes libraries installed for that instance win over global ones; the reverse order lets shared versions override every instance, which is rarely what you want.
+
+### Using `MclhrResolver` directly
+
+The facade is a thin wrapper. When you need relative-path resolution or want to share one resolver across components, use `MclhrResolver` directly:
+
+| Member | Description |
+| --- | --- |
+| `MclhrResolver(List<MclhrStore> stores, boolean failOnMissing)` | Copies the list on construction and filters `null` |
+| `List<MclhrStore> stores()` | Immutable view preserving priority order |
+| `Path resolve(MclhrLibrary)` | One library; `null` when missing and skipping is allowed |
+| `Path resolve(MclhrLibrary, String relativePath)` | Tries the relative path first (Maven `findPath`), then falls back to coordinates |
+| `List<Path> resolveAll(List<MclhrLibrary>)` | Batch variant that skips `null` |
+| `static String sha1(Path)` | Computes a file's SHA-1 for host-side comparisons |
+
+`resolve(library, relativePath)` matters for version JSON: Minecraft's `downloads.artifact.path` is authoritative, and a few libraries (for example Forge's `server-<version>-extra.jar`) do not match the coordinate-derived path, so the path is tried first and the coordinate second. The relative path only works on stores that implement `findPath`; flat stores skip that step.
+
+The resolver is thread-safe: the store list is copied on construction and `resolve` writes no shared state. If a custom `MclhrStore` has a mutable cache, thread-safety is the implementation's responsibility.
+
+## 4. `MclhrLoader`: handing jars to the host
+
+`MclhrLoader` does not choose an injection mechanism; it resolves and invokes a callback per jar. The host's `JarConsumer` decides whether that means `Instrumentation.appendToSystemClassLoaderSearch`, `URLClassLoader.addURL`, or something else.
+
+```java
+int loaded = MclhrLoader.loadManifest(
+        Path.of("mclhr.json"),
+        List.of(Path.of("shared-libraries")),
+        jar -> instrumentation.appendToSystemClassLoaderSearch(new JarFile(jar.toFile())),
+        (message, percent) -> System.out.println(percent + "% " + message));
+```
+
+| Method | Description |
+| --- | --- |
+| `loadManifest(Path, List<Path>, JarConsumer)` | Reads and resolves the manifest, no progress |
+| `loadManifest(Path, List<Path>, JarConsumer, MclhrProgress)` | Same, reporting progress from 0 to 100 |
+| `loadCoordinates(List<String>, List<Path>, JarConsumer)` | Resolves coordinates, then invokes the consumer |
+| `loadCoordinates(List<String>, List<Path>, JarConsumer, MclhrProgress)` | Same, with progress |
+
+`MclhrProgress` is a functional interface; `MclhrProgress.NONE` is the no-op implementation. mclhr supplies the percentage: it jumps to 10 after resolution and then grows linearly with the number of loaded jars until 100.
+
+## 5. Minecraft launch plans
+
+`ext.minecraft` turns an installation directory into a `LaunchPlan`. The plan is plain data: it starts no process, writes no file, and touches no registry. Printing, asserting, and generating an agent plan all happen at this layer.
+
+```java
+import com.hibernet.mclhr.bus.DriverRegistry;
+import com.hibernet.mclhr.ext.minecraft.LaunchPlan;
+import com.hibernet.mclhr.ext.minecraft.LaunchPlanner;
+import com.hibernet.mclhr.ext.minecraft.LaunchRequest;
+import com.hibernet.mclhr.ext.minecraft.PlanResult;
+
+Path instance = Path.of("instances", "forge-1.20.1");
+DriverRegistry drivers = DriverRegistry.loadBundled();
+LaunchPlanner planner = new LaunchPlanner(instance, drivers);
+
+LaunchRequest request = new LaunchRequest()
+        .versionId("1.20.1-forge-47.4.29")
+        .side(LaunchRequest.Side.SERVER)
+        .platform("windows")
+        .addModDirectory(Path.of("D:/shared-mods"))
+        .addProgramArg("nogui")
+        .checkIntegrity(true);
+
+PlanResult result = planner.planDetailed(request);
+LaunchPlan plan = result.plan();
+for (String warning : result.warnings()) {
+    System.err.println("[warn] " + warning);
+}
+List<String> command = plan.command(Path.of("C:/Java/jdk-17/bin/java.exe"));
+```
+
+`LaunchRequest` is a mutable fluent object; every setter returns itself:
+
+| Method | Default | Description |
+| --- | --- | --- |
+| `side(LaunchRequest.Side)` | `CLIENT` | Client or server; selects the later branch |
+| `versionId(String)` | Auto-selected | When blank, the last name in `versions/` is used |
+| `platform(String)` | Normalized from `os.name` | `windows`, `linux` or `osx` |
+| `gameDir(Path)` | Instance root | Feeds `${game_directory}` and friends |
+| `nativesDir(Path)` | `natives/<versionId>` | Native extraction target |
+| `mainClassOverride(String)` | `null` | Overrides the main class from version JSON and drivers |
+| `feature(String, boolean)` | Empty | `features` conditions in `rules` |
+| `placeholder(String, String)` | Empty | Extra custom placeholders |
+| `addJvmArg(String)` / `addProgramArg(String)` | Empty | Extra arguments (appended after generated ones) |
+| `addModDirectory(Path)` | Empty | Extra mod directories, translated by drivers |
+| `checkIntegrity(boolean)` | `true` | Run the integrity check after planning |
+| `deepCheck(boolean)` | `false` | Read every jar entry for CRC validation |
+
+`LaunchPlanner`'s public surface: the constructors `LaunchPlanner(Path instanceRoot)` and `LaunchPlanner(Path instanceRoot, DriverRegistry drivers)`; the accessors `instanceRoot()`, `librariesDirectory()` and `resolver()`; `version(String id)` returning `VersionMeta`; `planDetailed(LaunchRequest)` returning `PlanResult`; and `plan(LaunchRequest)` returning just a `LaunchPlan`.
+
+`PlanResult` is the record `PlanResult(LaunchPlan plan, List<String> warnings)`; warnings cover non-fatal issues such as a missing client jar, unresolved placeholders, or a missing intermediary. Whether a warning should become an error is the host's decision.
+
+`LaunchPlan`'s public surface:
+
+| Method | Returns | Description |
+| --- | --- | --- |
+| `jvmArgs()` | `List<String>` | JVM arguments (with the `-cp` value already replaced) |
+| `mainClass()` | `String` | Main class; may be `null` in jar mode |
+| `programArgs()` | `List<String>` | Program arguments |
+| `workingDirectory()` | `Path` | Working directory |
+| `classpath()` | `List<Path>` | Deduplicated classpath |
+| `modulePath()` | `List<Path>` | The `-p` module path (non-empty when it came from an args file) |
+| `natives()` | `List<NativeExtraction>` | Native jars and extraction targets |
+| `command(Path javaExecutable)` | `List<String>` | Full command line |
+| `argFileText()` | `String` | Java `@argfile` text, quoted where needed |
+| `windowsCommandLine(Path)` | `String` | Single-line command for display and debugging |
+| `describe()` | `String` | Human-readable summary |
+
+Planning happens in two halves: first libraries, rules, natives and placeholders from the version JSON; then drivers contribute their differences through `ComposeLaunch`. `LoaderKind.detect(mainClass, libraries)` recognises the loader family; `FORGE_LEGACY`, `FORGE_MODERN`, `FORGE_SHIM`, `NEOFORGE`, `FABRIC`, `QUILT` and `VANILLA` select the later branch.
+
+Client and server are not the same flow. A client must locate version JSON: without a `versionId`, the directories under `versions/` are sorted by name and the last one containing `<id>.json` is picked, and if there is none the plan fails. The value of the `-cp ${classpath}` entry that Mojang's `arguments.jvm` already contains must be **replaced** rather than appended to; natives only produce an extraction plan, and the actual extraction is done by the host or `NativeExtractor`. A server first looks for the installer-generated `win_args.txt` or `unix_args.txt`: when found, the plan preserves the file's `-p`, `-cp` and `-DlegacyClassPath`, absolutizes every relative path, and then lets drivers add properties (for example NeoForge's `fml.modFolders`). Only when no args file exists does it fall back to version JSON, and then only Fabric, Quilt and vanilla servers are supported: Forge and NeoForge report a clear error because their server contract lives in installer output, not in version JSON.
+
+`LaunchRequest.checkIntegrity(true)` (the default) makes `planDetailed` call `IntegrityChecker` at the end and throw `McException` with `IntegrityReport.describe()` in the message on failure. Pass `false` when you only want the plan, or run the check yourself. `deepCheck(true)` reads every jar entry and costs noticeably more; it fits pre-release smoke tests.
+
+```mermaid
+sequenceDiagram
+    participant Host as Host launcher
+    participant Planner as LaunchPlanner
+    participant Meta as VersionMeta
+    participant Registry as DriverRegistry
+    participant Bus as DefaultMclhrBus
+    participant Check as IntegrityChecker
+    Host->>Planner: planDetailed(request)
+    Planner->>Meta: read version JSON and merge inheritsFrom
+    Planner->>Planner: collect classpath, natives, placeholders
+    Planner->>Registry: bus().handles(ComposeLaunch.class)
+    Planner->>Bus: dispatch(ComposeLaunch.INSTANCE, context)
+    Bus-->>Planner: LaunchDraft (main class, libraries, properties, args)
+    Planner->>Check: check(CheckRequest)
+    Check-->>Planner: IntegrityReport
+    Planner-->>Host: PlanResult (plan and warnings)
+```
+
+## 6. Driver registration and the bus
+
+Drivers are separate jars discovered through ServiceLoader; the only core-side entry point is `DriverRegistry`. For an integrator, the normal path is load, then hand the registry to `LaunchPlanner`.
+
+```java
+DriverRegistry registry = DriverRegistry.load(List.of(Path.of("drivers")));
+for (DriverRegistry.DriverInfo info : registry.drivers()) {
+    System.out.println(info.id() + " " + info.version() + " " + info.sha256());
+}
+MclhrBus bus = registry.bus();
+```
+
+| Method | Description |
+| --- | --- |
+| `static DriverRegistry load(List<Path> directories)` | Scans directories (non-recursive), loading every `*.jar` |
+| `static DriverRegistry loadBundled()` | Extracts the drivers embedded in the core jar, then loads them |
+| `static Path bundledDirectory()` | Temporary directory of embedded drivers; `null` when none exist |
+| `static List<String> bundledNames()` | Jar names listed in `mclhr/drivers/index.txt` |
+| `static String sha256(Path)` | Computes a jar's SHA-256 (used for verification) |
+| `MclhrBus bus()` | The typed operation bus |
+| `List<DriverInfo> drivers()` | Snapshot of mounted drivers |
+| `int handlerCount()` | Total number of registered handlers |
+
+`DriverInfo` is the record `DriverInfo(String id, String name, String version, String jar, int priority, long size, String sha256)`.
+
+The bus has three actions: `subscribe`, `dispatch` and `handles`. Drivers subscribe in `mount`; hosts rarely subscribe but may dispatch:
+
+```java
+LaunchInput input = LaunchInput.builder()
+        .instanceRoot(instance)
+        .librariesDirectory(instance.resolve("libraries"))
+        .versionId("26.3-fabric")
+        .gameVersion("26.3")
+        .mainClass("net.fabricmc.loader.impl.launch.knot.KnotClient")
+        .side(Side.CLIENT)
+        .artifact(ArtifactRef.optional("net.fabricmc", "intermediary", "26.3"))
+        .build();
+
+LaunchDraft draft = registry.bus().dispatch(ComposeLaunch.INSTANCE,
+        new DriverContext(input, MclhrLog.get("host")));
+```
+
+`LaunchDraft` and `JvmDraft` are the only objects a driver may write:
+
+| Draft | Method | Effect |
+| --- | --- | --- |
+| `LaunchDraft` | `mainClass(String)` | Overrides the main class |
+| `LaunchDraft` | `artifact(ArtifactRef)` | Adds a library, resolved by `relativePath` or coordinate |
+| `LaunchDraft` | `property(String, String)` | Adds a `-D` property; existing values are not overwritten |
+| `LaunchDraft` | `jvmArg(String)` / `programArg(String)` | Adds an argument |
+| `LaunchDraft` | `modDirectory(Path)` | Adds an extra mod directory |
+| `LaunchDraft` | `note(String)` | Flows into `PlanResult.warnings()` |
+| `JvmDraft` | `property(String, String)` | System property |
+| `JvmDraft` | `extraClasspath(Path)` | Adds a classpath entry |
+| `JvmDraft` | `open(ModuleAccess)` / `export(ModuleAccess)` | JPMS open or export |
+| `JvmDraft` | `note(String)` | Agent log note |
+
+The two phases differ: `ComposeLaunch` runs in the launcher process and produces a command line; `ApplyJvm` runs in the game JVM's `premain` and changes the running JVM directly. A driver usually subscribes to both but reads only the matching input: `DriverContext.input()` is `null` in the agent phase, and `DriverContext.jvm()` is `null` in the planning phase.
+
+The bus executes in ascending `(priority, driverId)` order and all handlers share one result object, so a later driver sees properties and libraries written earlier; equal priorities fall back to lexicographic driver id, which keeps results reproducible. `handles(Class)` is the planner's branch switch: when no driver handles `ComposeLaunch`, `LaunchPlanner` gets a `null` draft and uses the built-in fallback. Any handler that throws `DriverException` or an unchecked exception fails the dispatch immediately, and the message carries the driver id and operation id so you can tell which jar is at fault.
+
+```mermaid
+sequenceDiagram
+    participant Host as Host
+    participant Registry as DriverRegistry
+    participant Loader as DriverClassLoader
+    participant Driver as Driver implementation
+    participant Bus as DefaultMclhrBus
+    Host->>Registry: load(List of directories)
+    Registry->>Loader: one child-first loader per jar
+    Registry->>Loader: ServiceLoader.load(Driver.class, loader)
+    Loader-->>Registry: Driver instance
+    Registry->>Driver: descriptor()
+    Registry->>Registry: check apiVersion and id uniqueness
+    Registry->>Driver: mount(DriverBusView)
+    Driver->>Bus: subscribe(ComposeLaunch.class, priority, handler)
+    Host->>Bus: dispatch(ComposeLaunch.INSTANCE, context)
+```
+
+The byte-level registration constraints (ServiceLoader file, parent-visible packages, `apiVersion`, jar layout) are laid out on the [ABI](abi) page. Here you only need to remember: **a driver may contribute data or throw `DriverException`; it cannot veto, replace the flow, or skip other drivers**. Failures are fail-fast by default, and messages include the `driverId` and the operation `id`.
+
+## 7. Mod sync and integrity checking
+
+`ModCatalog` solves the mismatch between loaders that only scan `mods/` and mods that live in arbitrary directories: it projects source directories into the instance's `mods/`, uses a state file for idempotence, and deletes only files it created and nobody modified.
+
+```java
+List<ModCatalog.Source> sources = ModCatalog.sources(
+        instance,
+        List.of(Path.of("D:/shared-mods")),
+        ModCatalog.Mode.LINK);
+
+ModCatalog.Report report = ModCatalog.sync(instance, sources, false, true);
+System.out.println(report.describe());
+boolean ok = report.ok();
+long linked = report.count(ModCatalog.Action.LINKED);
+```
+
+| API | Description |
+| --- | --- |
+| `static List<Source> sources(Path, List<Path>, Mode)` | Reads `mods.json` plus CLI directories, deduplicates, sorts by priority descending |
+| `static Report sync(Path, List<Source>, boolean dryRun, boolean prune)` | Projects; `dryRun` only reports |
+| `static Path stateFile(Path)` / `static Path configFile(Path)` | `.mclhr/materialized.json` / `.mclhr/mods.json` |
+| `static String sha256(Path)` | Hash of a single file |
+
+The `Action` enum is the heart of the report: `LINKED`, `COPIED`, `SYMLINKED`, `EXISTING`, `DUPLICATE_ID`, `NAME_COLLISION`, `STALE`, `REPLACED`, `SKIPPED`. `Report.ok()` is false only when a `NAME_COLLISION` or `SKIPPED` entry exists.
+
+The projection rules are worth reading line by line because they explain why a mod may not show up: sources only contribute top-level `*.jar` files (`*.disabled.jar` does not count); same-name files are won by the higher-priority source and reported as `NAME_COLLISION`; a duplicate `modId` keeps the first and records `DUPLICATE_ID` **without failing**; identical target content is `EXISTING` and is not rewritten; an existing target with different content that mclhr did not create only produces a warning and is never overwritten; `prune` deletes only entries recorded in the state file whose hash still matches, and keeps user-modified files with a warning; `dryRun` writes nothing.
+
+`ModScanner` and `ModInfo` read metadata only (`fabric.mod.json`, `mods.toml`, `neoforge.mods.toml`, JarJar and JiJ); they load no classes and modify no jars:
+
+```java
+List<ModInfo> mods = ModScanner.scan(instance.resolve("mods"));
+for (ModInfo mod : mods) {
+    System.out.println(mod.kind() + " " + mod.id() + " " + mod.version());
+}
+```
+
+Artifact-level preflight goes through `IntegrityChecker`:
+
+```java
+IntegrityReport report = IntegrityChecker.check(new CheckRequest(
+        plan.classpath(),
+        plan.modulePath(),
+        plan.natives().stream().map(NativeExtraction::jar).toList(),
+        plan.mainClass(),
+        List.of(),
+        false));
+
+if (!report.ok()) {
+    for (IntegrityReport.Issue issue : report.errors()) {
+        System.out.println(issue.kind() + ": " + issue.message());
+    }
+}
+```
+
+`Issue.kind()` values: `missing-jar`, `corrupt-jar`, `corrupt-entry`, `duplicate-class`, `missing-module-path`, `corrupt-module-path`, `main-class`, `declared-class`, `service-impl` (WARN), `service-read` (WARN), plus `missing-native` and `corrupt-native`. It answers only whether inputs are complete, readable and duplicate-free; it does no dependency solving, side filtering, capability checks or mod-id deduplication.
+
+The exclusion rules are what keep the check from crying wolf: duplicate classes are compared only within the classpath, and the module path is indexed but never compared; platform-variant jars (file names containing `-linux-`, `-windows-`, `-aarch_64` and similar), `META-INF/versions/**`, `module-info.class` and natives are all excluded; an implementation class missing from `META-INF/services/*` is only a WARN, because loaders often ship CLI-only providers in dependencies that are not installed. `IntegrityReport` exposes `issues()`, `jars()`, `classes()`, `duplicates()`, `ok()`, `errors()`, `warnings()` and `describe()`; hosts can log `describe()` directly.
+
+## 8. Agent plans
+
+The agent's input is a JSON document: `classpath`, `properties`, `opens` and `exports`, plus the context drivers need (instance root, version, side, main class, extra mod directories).
+
+```java
+AgentPlan agentPlan = AgentPlan.from(plan.jvmArgs(), plan.classpath(), true)
+        .withContext(instance, "26.3-fabric", "server",
+                plan.mainClass(), List.of(Path.of("D:/shared-mods")));
+agentPlan.write(Path.of("plan.json"));
+```
+
+| Method | Description |
+| --- | --- |
+| `static AgentPlan from(List<String>, List<Path>, boolean)` | Extracts properties, opens and exports, and classpath from JVM args |
+| `AgentPlan withContext(...)` | Adds driver context and returns a new instance |
+| `static AgentPlan parse(String)` / `static AgentPlan read(Path)` | Deserializes |
+| `void write(Path)` / `String toJson()` | Serializes |
+
+`MclhrAgent.premain(String, Instrumentation)` applies the plan: `System.setProperty`, `appendToSystemClassLoaderSearch`, and `redefineModule` for opens and exports, then loads drivers from `-Dmclhr.drivers` or bundled resources and dispatches `ApplyJvm`. It only pushes results the launcher already computed into the JVM and performs no bytecode transformation; an upper-layer agent that rewrites bytecode should chain after it.
+
+## 9. Logging
+
+`MclhrLog` is the log factory, `MclhrLogger` is an SLF4J-style logger, and `LogSink` is the single interface through which a host takes over output.
+
+```java
+MclhrLog.setSink((name, level, message, error) ->
+        myLogger.log(level.name(), "[" + name + "] " + message, error));
+
+MclhrLogger log = MclhrLog.get("my-driver");
+log.infof("scanned {} jars", count);
+MclhrLog.setLevel(LogLevel.DEBUG);
+```
+
+Resolution order: a host `setSink` (pass `null` to restore automatic resolution), then SLF4J by reflection when it is on the classpath, then the built-in stderr sink. The level comes from `-Dmclhr.log.level=TRACE|DEBUG|INFO|WARN|ERROR|OFF` and defaults to `INFO`.
+
+```mermaid
+flowchart LR
+    L["MclhrLog.get(name)"] --> S{"Host called setSink"}
+    S -->|"yes"| H["Host LogSink"]
+    S -->|"no"| J{"SLF4J on the classpath"}
+    J -->|"yes"| F["Slf4jSink: reflective bridge"]
+    J -->|"no"| E["StderrSink"]
+```
+
+No logging method throws: a logging failure must never affect scanning or loading. Formatting uses `{}` placeholders and leaves a placeholder in place rather than swallowing it when arguments run out.
+
+## 10. Exceptions and message texts
+
+| Exception | Thrown by | Typical trigger |
+| --- | --- | --- |
+| `MclhrException` | Library resolution, manifests, agent plans | Missing library, SHA-1 mismatch, malformed manifest |
+| `McException` | `ext.minecraft` | Missing version JSON, missing args file, missing server jar, driver failure |
+| `DriverException` | Driver load, mount, dispatch | ServiceLoader failure, `apiVersion` mismatch, duplicate id, handler exception |
+
+Key messages, translated below (the runtime emits them in Chinese; ASCII fragments such as `stores=`, identifiers and paths are matchable as-is):
+
+- Missing library: `library not found <coordinate> (file <file>, stores=[...])`
+- Verification: `SHA-1 mismatch: <path> (expected <a>, actual <b>)`
+- Coordinate: `coordinate format must be group:artifact:version[:classifier]: <input>`
+- Manifest: `manifest root must be an object` / `manifest needs a modules or libraries array`
+- Driver version: `driver <id> requires API <n>, current core is <m>`
+- Duplicate driver: `duplicate driver id: <id> (<jar>)`
+
+## 11. API versus ABI
+
+The source-level API answers "how do I call this"; the binary ABI answers "can an already-compiled driver still run on a new core". The criteria differ:
+
+| Dimension | API (this page) | ABI ([ABI](abi) page) |
+| --- | --- | --- |
+| Focus | Signatures, call order, returned shapes | Class names, method descriptors, class loaders, ServiceLoader, `apiVersion` |
+| How it breaks | Source compile failure | `NoSuchMethodError`, `ClassNotFoundException`, or an explicit load rejection at runtime |
+| Who needs it most | Integrators, tool authors | Driver authors, hosts embedding the core |
+
+Integrators who only touch stable facades such as `Mclhr`, `LaunchPlanner` and `LaunchPlan` can stop at this page. Anyone publishing a driver, or embedding mclhr into another agent or launcher, must also read the ABI page, especially the two rules that are enforced at runtime: never package `mclhr-ld-spi` into a driver, and keep `apiVersion` equal to `Ld.API_VERSION`.
