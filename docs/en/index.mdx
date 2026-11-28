@@ -5,6 +5,15 @@ description: Entry points for users, modpack authors, and developers.
 
 # mclhr Documentation
 
+```mermaid
+flowchart LR
+    C["CLI / Agent"] --> P["Launch plan"]
+    P --> D["loader-driver"]
+    D --> L["Fabric / Forge / NeoForge"]
+    P --> S["store / library resolution"]
+    S --> L
+```
+
 - [Users / server operators](/en/users/mclhr)
 - [Modpack authors](/en/pack-authors/mclhr)
 - [Developers](/en/developers/mclhr)

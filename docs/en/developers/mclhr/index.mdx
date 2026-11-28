@@ -9,7 +9,40 @@ toc: true
 
 mclhr's core principle: **decide what the loader's inputs are and ensure they are complete, readable, and free of duplicates.** Class loading, dependency solving, remapping, Mixin application, and per-mod compatibility patches belong to the loader.
 
-> 📷 Suggested image: mclhr module diagram showing core, ld-spi, three drivers, CLI, and Agent. (image pending)
+```mermaid
+flowchart TB
+    subgraph Launcher["Host launcher process"]
+        CLI["MclhrCli / McCli"]
+        Facade["Mclhr facade: Builder + Resolver"]
+        Planner["ext.minecraft LaunchPlanner"]
+    end
+    subgraph Core["mclhr.jar (core)"]
+        Registry["DriverRegistry + DriverClassLoader"]
+        Bus["DefaultMclhrBus"]
+        Check["IntegrityChecker"]
+        Agent["MclhrAgent (premain)"]
+    end
+    SPI["mclhr-ld-spi: Driver / MclhrBus / DTOs / MclhrLog"]
+    Fabric["mclhr-driver-fabric"]
+    Forge["mclhr-driver-forge"]
+    NeoForge["mclhr-driver-neoforge"]
+    CLI --> Facade
+    Facade --> Planner
+    Planner --> Bus
+    Planner --> Check
+    Planner --> Plan["LaunchPlan (pure data)"]
+    Registry --> Bus
+    Registry --> Fabric
+    Registry --> Forge
+    Registry --> NeoForge
+    Bus --> SPI
+    Fabric --> SPI
+    Forge --> SPI
+    NeoForge --> SPI
+    Plan --> Agent
+    Plan --> Game["Game JVM"]
+    Agent --> Game
+```
 
 ## 1. Modules
 
@@ -135,7 +168,27 @@ Integrity checks do not solve dependencies or guarantee version compatibility.
 - JavaFX platform mismatch;
 - putting dependency solving into mclhr.
 
-> 📷 Suggested image: class diagram of per-driver ClassLoader isolation and the parent exposure boundary. (image pending)
+```mermaid
+flowchart TD
+    Host["Host launcher / scripts"] --> CLI["MclhrCli / McCli"]
+    Host --> Lib["Mclhr facade embedded as a library"]
+    CLI --> Registry["DriverRegistry"]
+    Lib --> Registry
+    Registry --> L1["fabric driver ClassLoader"]
+    Registry --> L2["forge driver ClassLoader"]
+    Registry --> L3["neoforge driver ClassLoader"]
+    L1 --> Contract["Parent loader: com.hibernet.mclhr.ld.* and the JDK"]
+    L2 --> Contract
+    L3 --> Contract
+    L1 --> Own1["Driver-owned dependencies: ASM / Gson"]
+    L2 --> Own2["Driver-owned dependencies: Kotlin standard library"]
+    L3 --> Own3["Driver-owned dependencies: its own runtime"]
+    L1 -.->|forbidden| CoreImpl["Core-internal packages: bus / check / ext.minecraft"]
+    L2 -.->|forbidden| CoreImpl
+    L3 -.->|forbidden| CoreImpl
+    Excess["Anti-pattern: core internals on the parent-first allowlist"] -.->|couples to internals| CoreImpl
+    Leak["Anti-pattern: driver classes shipped inside the core"] -.->|hot swap stops working| L1
+```
 
 ## 13. Architecture overview and module responsibilities
 
@@ -178,7 +231,35 @@ flowchart TB
 
 Making drivers standalone jars has three direct benefits: the core carries no loader knowledge; a driver can be released and rolled back on its own; and a failure can be attributed to one jar and one driver id. The price is one isolated class loader per driver; the rules are in section 16.
 
-> 📷 Suggested image: sequence diagram inside the launcher process showing discover driver, isolated load, mount, dispatch, and draft merge, with Registry, ClassLoader, Bus, and LaunchPlanner as participants. (image pending)
+```mermaid
+sequenceDiagram
+    participant LP as LaunchPlanner
+    participant R as DriverRegistry
+    participant CL as DriverClassLoader
+    participant D as Driver instance
+    participant B as DefaultMclhrBus
+    participant DR as LaunchDraft
+    LP->>R: discover drivers, explicit directory before instance directory, bundled, built-in
+    R->>CL: one child-first loader per driver jar
+    CL->>D: ServiceLoader reads the META-INF/services entry
+    R->>D: mount(bus)
+    D->>B: subscribe(ComposeLaunch, 90 or 100)
+    Note over R: a duplicate id or a wrong apiVersion fails right here
+    LP->>B: handles(ComposeLaunch.class)
+    alt no driver handles the operation
+        B-->>LP: false
+        LP->>LP: take the built-in core fallback branch
+    else a driver handles it
+        B-->>LP: true
+        LP->>B: dispatch(ComposeLaunch.INSTANCE, DriverContext)
+        loop ascending priority, equal values by driver id order
+            B->>D: invoke the handler with the shared result object
+            D->>DR: mainClass / artifact / property / jvmArg / programArg / note
+        end
+        B-->>LP: the merged LaunchDraft
+        LP->>LP: compose the LaunchPlan as pure data
+    end
+```
 
 ## 14. The ld-spi bus: subscriptions, priority, and DTOs
 
@@ -326,7 +407,35 @@ One point must be stated plainly: child-first does not mean the parent loader ca
 
 Three practical rules follow: do not try to "register" your own classes into the parent loader; do not share static state between drivers, because all cross-driver communication happens through draft objects on the bus; and do not assume a driver and its host share one class loader, so keep every `instanceof` check within ld-spi types.
 
-> 📷 Suggested image: class diagram of DriverClassLoader with one parent loader and three child loaders, marking which packages resolve parent first and which resolve child first. (image pending)
+```mermaid
+flowchart LR
+    subgraph ParentLoader["Parent loader: the ClassLoader that hosts the core"]
+        Contract["com.hibernet.mclhr.ld.*"]
+        JdkPkgs["java.* javax.* jdk.* sun.* com.sun.*"]
+        XmlPkgs["org.w3c.* org.xml.* org.ietf.*"]
+        CorePkgs["com.hibernet.mclhr.bus and other core internals"]
+    end
+    subgraph ChildLoaders["One DriverClassLoader per driver, child-first"]
+        L1["fabric driver"]
+        L2["forge driver"]
+        L3["neoforge driver"]
+    end
+    L1 -->|parent first| Contract
+    L2 -->|parent first| Contract
+    L3 -->|parent first| Contract
+    L1 -->|parent first| JdkPkgs
+    L2 -->|parent first| JdkPkgs
+    L3 -->|parent first| JdkPkgs
+    L1 -->|parent first| XmlPkgs
+    L2 -->|parent first| XmlPkgs
+    L3 -->|parent first| XmlPkgs
+    L1 -.->|child-first hit| P1["driver-private packages such as com.example.*"]
+    L2 -.->|child-first hit| P2["driver-bundled dependencies such as ASM"]
+    L3 -.->|child-first hit| P3["driver-bundled dependencies such as the Kotlin standard library"]
+    L1 -.->|parent fallback only, do not depend on it| CorePkgs
+    L2 -.->|parent fallback only, do not depend on it| CorePkgs
+    L3 -.->|parent fallback only, do not depend on it| CorePkgs
+```
 
 ## 17. Core API: Builder, store, maven, resolve, classpath
 
@@ -556,7 +665,34 @@ The agent and the CLI share one resolution result, which is the whole point of "
 
 The agent performs no bytecode transformation. If the host already runs a `-javaagent`, order mclhr first: apply the plan, then do bytecode interception.
 
-> 📷 Suggested image: premain sequence diagram showing plan read, ApplyJvm dispatch, classpath append, redefineModule, and the failure fallback branch. (image pending)
+```mermaid
+sequenceDiagram
+    participant JVM as JVM premain
+    participant A as MclhrAgent
+    participant R as DriverRegistry
+    participant B as DefaultMclhrBus
+    participant I as Instrumentation
+    JVM->>A: -javaagent:mclhr.jar=plan.json
+    A->>A: read the =path argument first, then -Dmclhr.agent.plan
+    alt neither source is present
+        A-->>JVM: print agent idle and return without failing
+    end
+    A->>R: load a registry unless -Dmclhr.noDrivers=true
+    R->>R: prefer -Dmclhr.drivers, fall back to the bundled drivers
+    A->>B: handles(ApplyJvm.class)
+    alt a driver handles ApplyJvm
+        A->>B: dispatch(ApplyJvm.INSTANCE, DriverContext)
+        B-->>A: JvmDraft properties / extraClasspath / opens / exports
+        A->>A: merge the draft into the original plan
+    else no driver, or the driver fails
+        A->>A: warn only and continue with the original plan
+    end
+    A->>A: apply System.setProperty entries before the loader reads config
+    A->>I: appendToSystemClassLoaderSearch for every existing jar
+    I-->>A: skip missing jars and ones already on java.class.path
+    A->>I: redefineModule applies opens and exports
+    I-->>A: verbose mode self-checks with isOpen and isExported
+```
 
 ## 21. Integrity checks and SHA-256 driver manifests
 

@@ -9,7 +9,22 @@ toc: true
 
 mclhr 把整合包的“库、启动计划、加载器差异”从启动器代码里拆出来。整合包作者需要理解实例布局、store 优先级、启动清单和驱动，才能做出可移植、可校验的包。
 
-> 📷 配图建议：实例目录树与 multi-store 优先级图。（待补图）
+```mermaid
+flowchart TD
+    MAN["mclhr.json：核心库清单，只给 resolve 与 classpath"] --> RES["MclhrResolver：按 store 顺序查找"]
+    LIB["libraries/：Maven 布局实例库（权威来源）"] --> RES
+    SHR["shared-libraries/：扁平共享库，跨实例复用"] --> RES
+    RES --> B1["Mclhr.builder()：store 调用顺序就是查找顺序"]
+    B1 --> S1["第 1 个 store：flat(shared-libraries)"]
+    S1 --> S2["第 2 个 store：maven(instance/libraries)"]
+    S2 --> S3["第 3 个 store：自定义 MclhrStore"]
+    S3 --> WIN["首个命中胜出：存在且是普通文件即算命中，不比较大小与修改时间"]
+    WIN --> NOTE["LaunchPlanner 固定只挂 maven(instance/libraries)，缺失即失败"]
+    VER["versions/：版本 JSON 与客户端 jar（含 inheritsFrom）"] --> MC["mc info / plan / run / check"]
+    MOD["mods/：加载器唯一扫描的模组目录"] --> MC
+    DOT[".mclhr/：drivers、mods.json、materialized.json"] --> MC
+    NAT["natives/ 与 assets/：客户端 native 与资源"] --> MC
+```
 
 ## 一、实例布局
 
@@ -108,7 +123,22 @@ Mclhr mclhr = Mclhr.builder()
 
 第 4 条是有意的：坏文件不能被后面 store 里的好文件悄悄掩盖，否则包在不同机器上表现不一致。
 
-> 📷 配图建议：坐标 → store 链 → 命中 → SHA-1 校验的判定流程图。（待补图）
+```mermaid
+flowchart TD
+    REQ["库请求：版本 JSON 的 downloads.artifact.path 或一个坐标"] --> HAS{"请求带相对路径？"}
+    HAS -->|"是"| PATH["按 store 顺序调用 findPath"]
+    HAS -->|"否"| COORD["按 store 顺序调用 find 坐标"]
+    PATH --> PHIT{"findPath 命中？"}
+    PHIT -->|"否"| COORD
+    PHIT -->|"是"| SHA{"SHA-1 与清单一致？"}
+    COORD --> CHIT{"find 命中？"}
+    CHIT -->|"是"| SHA
+    CHIT -->|"否"| MISS{"optional=true 或 allowMissing()？"}
+    MISS -->|"是"| NIL["返回 null：调用方跳过并记 DEBUG"]
+    MISS -->|"否"| FAIL["抛找不到库：坐标、文件名、stores 列表"]
+    SHA -->|"是"| ACCEPT["返回文件路径，交给 classpath"]
+    SHA -->|"否"| THROW["立即抛 SHA-1 不匹配，不降级到后面的 store"]
+```
 
 ### 混排建议
 
@@ -224,7 +254,24 @@ Fabric、Forge、NeoForge 的 profile 都是「`inheritsFrom` 原版 + 自己的
 - NeoForge：`fml.modFolders` 接受的是 **jar 文件**（`InDevFolderLocator` 按文件处理），驱动把每个目录展开成排序后的 `*.jar`；目录里没有 jar 会告警 `NeoForge 额外 mod 目录里没有 jar: ...`；
 - Forge：1.20.1 与 26.3 的 fmlloader 都没有等价属性，驱动只告警 `Forge 不支持额外 mod 目录属性（fml.modFolders 仅 NeoForge）；请把 [...] 物化/链接到 mods/`，此时必须走 `mc mods sync`。
 
-> 📷 配图建议：两相总线（ComposeLaunch 规划相位 / ApplyJvm premain 相位）与额外 mod 目录的数据流。（待补图）
+```mermaid
+flowchart TD
+    INPUT["整合包输入：--version、--mod-dir、--drivers"] --> BUS["DefaultMclhrBus：按 priority 与 driverId 排序后依次派发"]
+    BUS --> C["规划相位 ComposeLaunch：在启动器进程里跑"]
+    C --> F1["Fabric / Quilt：改 KnotServer、写 fabric.gameJarPath、补 intermediary"]
+    C --> G1["Forge：写 -DlibraryDirectory，收到额外 mod 目录即告警"]
+    C --> N1["NeoForge：写 -DlibraryDirectory 与 -Dfml.modFolders"]
+    C --> PLAN["LaunchPlan：纯数据，可 --print desc 预览"]
+    PLAN --> AGENT["游戏 JVM：MclhrAgent premain"]
+    AGENT --> A["premain 相位 ApplyJvm"]
+    A --> F2["Fabric：fabric.addMods 接受目录列表"]
+    A --> G2["Forge：无等价属性，只告警"]
+    A --> N2["NeoForge：目录展开成排序后的 jar 列表"]
+    F2 --> LOAD["加载器扫描 mods/ 与额外 mod 目录"]
+    N2 --> LOAD
+    G2 --> SYNC["mc mods sync 把外部目录投影进 mods/"]
+    SYNC --> LOAD
+```
 
 ## 五、mod 目录
 
@@ -391,7 +438,36 @@ java -jar mclhr.jar mc mods sync --instance <dir> --mod-dir <dir> --mode link --
 | `[mclhr-agent] [warn] 找不到模块 java.base（略过 sun.security.util）` | opens/exports 的目标模块名写错 | 按安装器 args 原文的模块名改写 |
 | `mclhr mc: 模组物化存在冲突，详见上方报告` | `mods/` 里有非 mclhr 创建的同名文件 | `--dry-run` 看 `NAME_COLLISION`，手工移走后重跑 |
 
-> 📷 配图建议：`mc mods sync` 前后 mods 目录与状态文件的对比截图。（待补图）
+```mermaid
+flowchart TD
+    START["mc mods sync：来源按 priority 降序，同优先级按路径字符串排序"] --> SCAN["只投影 *.jar，跳过 *.disabled.jar，不改源文件"]
+    SCAN --> STATE["读取 mods/ 目标与 .mclhr/materialized.json"]
+    SCAN -.-> SKIP["SKIPPED：读元数据或投影失败，计入失败"]
+    STATE --> EXISTS{"目标已有同名文件？"}
+    EXISTS -->|"否"| CREATE["LINKED / COPIED / SYMLINKED：新建投影"]
+    EXISTS -->|"是"| CREATED{"目标由 mclhr 创建？"}
+    CREATED -->|"否"| COLLIDE["NAME_COLLISION：跳过并计入失败"]
+    CREATED -->|"是"| SAME{"目标哈希与源一致？"}
+    SAME -->|"是"| EXIST["EXISTING：幂等跳过，不重写"]
+    SAME -->|"否"| REPLACE["REPLACED：先删后建"]
+    CREATE --> DUP{"modId 已出现过？"}
+    REPLACE --> DUP
+    DUP -->|"是"| DUPL["DUPLICATE_ID：保留第一个并记录，不算失败"]
+    DUP -->|"否"| WRITE["写入 materialized.json 条目"]
+    DUPL --> WRITE
+    WRITE --> REPORT["逐条打印动作与来源"]
+    EXIST --> REPORT
+    STATE --> PRUNE{"带 --prune？"}
+    PRUNE -->|"否"| REPORT
+    PRUNE -->|"是"| OLD{"状态里有、本次未投影、哈希未变？"}
+    OLD -->|"是"| STALE["STALE：删除过期条目"]
+    OLD -->|"否"| KEPT["保留并告警：过期条目已被用户修改"]
+    STALE --> REPORT
+    KEPT --> REPORT
+    COLLIDE --> REPORT
+    SKIP --> REPORT
+    REPORT --> EXIT["有冲突时退出码 1，否则 0；--dry-run 不落盘不写状态"]
+```
 
 ## 十、常见问题
 

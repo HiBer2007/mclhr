@@ -11,7 +11,15 @@ mclhr (multiver class loader handle runtime) is a general-purpose JVM library re
 
 For users and server operators, mclhr is normally a CLI or Java Agent rather than a GUI.
 
-> 📷 Suggested image: mclhr CLI flow from resolve/plan/run to the loader. (image pending)
+```mermaid
+flowchart TD
+    JAR["mclhr.jar: one jar for both the CLI and -javaagent"] --> LIB["Library commands<br/>resolve / classpath / javafx"]
+    JAR --> MC["mc commands<br/>info / plan / run / check / drivers / mods / doctor"]
+    LIB --> FILES["Library files and classpath"]
+    MC --> PLAN["Launch plan<br/>JVM arguments, main class, program arguments, classpath, module path, natives"]
+    PLAN --> DRV["Drivers<br/>Fabric / Forge / NeoForge launch differences"]
+    DRV --> JVM["Game JVM and loader"]
+```
 
 ## 1. Installation
 
@@ -53,7 +61,17 @@ java -jar mclhr.jar mc mods   --instance <dir>
 
 `check` reports missing, duplicate, and corrupt artifacts only; it does not solve dependencies. `doctor` diagnoses the environment. `mods` lists scanned mods.
 
-> 📷 Suggested image: example `mc check` output with missing/duplicate/corrupt categories marked. (image pending)
+```mermaid
+flowchart TD
+    CMD["mc check --instance INSTANCE --side server --deep"] --> READ["Read every classpath entry and declared class"]
+    READ --> MISS{"Entry present and readable"}
+    MISS -->|"No"| R1["Missing: path reported, exit code 1"]
+    MISS -->|"Yes"| DUP{"Class name duplicated on the classpath"}
+    DUP -->|"Yes"| R2["Duplicate: ERROR duplicate-class, exit code 1"]
+    DUP -->|"No"| FULL{"--deep full read passes"}
+    FULL -->|"No"| R3["Corrupt: entry reported, exit code 1"]
+    FULL -->|"Yes"| OK["Pass: exit code 0"]
+```
 
 ## 5. Drivers
 
@@ -110,7 +128,13 @@ Drivers encode Fabric/Forge/NeoForge launch differences. In production, verify S
 
 Line up the runtime conditions before copying commands. mclhr itself is one jar, but it relies on more than "just download a file": the JDK version, the shape of the instance directory, the library store layout, the driver directory, and the server launch contract.
 
-> 📷 Suggested image: how the mclhr jar, instance directory, library stores, and driver directory relate. (image pending)
+```mermaid
+flowchart LR
+    JAR["mclhr.jar<br/>CLI and -javaagent"] --> INST["Instance directory<br/>versions/, libraries/, mods/, natives/, .mclhr/"]
+    JAR --> STORE["Library stores<br/>libraries (Maven layout)<br/>shared-libraries (flat layout)"]
+    JAR --> DRV["Driver directory<br/>--drivers, .mclhr/drivers, bundled in core"]
+    INST -->|"Instance libraries always resolve from libraries/"| STORE
+```
 
 | Item | Requirement | How to check |
 |---|---|---|
@@ -319,7 +343,19 @@ The flow below targets a Forge/NeoForge server; Fabric and vanilla work the same
 8. Supervise `java @run.args` with a service manager, set the working directory to the instance root, and collect stdout/stderr into log files;
 9. To stop, send `stop` first (a Minecraft server reads that command from stdin), wait for the process to exit and finish writing the world, and only then consider a forceful kill.
 
-> 📷 Suggested image: deployment flow: info check, plan review, check pre-flight, run, stop. (image pending)
+```mermaid
+flowchart TD
+    INSTALL["Install the server with the official installer<br/>confirm libraries/ and versions/ exist"] --> INFO["mc info: confirm loader and Java requirement"]
+    INFO --> PLAN["mc plan --side server --print desc<br/>check main class, classpath, module path"]
+    PLAN -->|"No plan can be produced, exit code 2"| FIX["Check versions/, the installer args file, and server.jar"]
+    PLAN -->|"Plan looks right"| CHECK["mc check --side server --deep"]
+    CHECK -->|"Non-zero exit code"| FIX2["Fix the artifacts from the report, never start with --no-check"]
+    CHECK -->|"Exit code 0"| USE{"Long-running service or headless verification"}
+    USE -->|"Long-running"| ARG["mc plan --print argfile --out run.args<br/>java @run.args supervised by the service manager"]
+    USE -->|"Headless"| RUN["mc run --side server"]
+    ARG --> STOP["Send stop, wait for the process to exit and the world to flush"]
+    RUN --> STOP
+```
 
 Why a service should use an argfile instead of `mc run`: `mc run` owns the child's stdin to send the stop marker, so interactive console commands are not forwarded; it is meant for headless verification and troubleshooting. An argfile hands launch control to the service manager, which is the most predictable option.
 
@@ -443,7 +479,15 @@ Driver loading order and failure messages:
 - The same id appearing twice reports a duplicate driver id; move the extra jar out of the directory first;
 - Errors thrown by a driver are wrapped as a mount failure with the original exception as the cause; raise the log level to DEBUG for more context.
 
-> 📷 Suggested image: screenshot of the four `mc drivers --verify` result markers. (image pending)
+```mermaid
+flowchart TD
+    VERIFY["mc drivers --verify drivers.sha256"] --> CMP["Compare every manifest entry with the loaded drivers"]
+    CMP --> Q{"Comparison result"}
+    Q -->|"Digest matches"| OK["OK: pass"]
+    Q -->|"Digest differs"| MIS["MISMATCH: counted as failure, exit code 1"]
+    Q -->|"Listed but never loaded"| MISS["MISSING: counted as failure, exit code 1"]
+    Q -->|"Loaded but not listed"| EXTRA["EXTRA: reported only, not a failure"]
+```
 
 ## 18. Security checklist
 

@@ -11,7 +11,15 @@ mclhr（multiver class loader handle runtime）是通用的 JVM 库解析、启�
 
 对用户和服务器管理员来说，mclhr 通常以命令行工具或 Java Agent 的形式出现，而不是 GUI。
 
-> 📷 配图建议：mclhr CLI 从 resolve/plan/run 到加载器的流程图。（待补图）
+```mermaid
+flowchart TD
+    JAR["mclhr.jar：CLI 与 -javaagent 是同一个 jar"] --> LIB["库命令<br/>resolve / classpath / javafx"]
+    JAR --> MC["mc 命令<br/>info / plan / run / check / drivers / mods / doctor"]
+    LIB --> FILES["库文件与 classpath"]
+    MC --> PLAN["启动计划<br/>JVM 参数、主类、程序参数、classpath、module path、natives"]
+    PLAN --> DRV["驱动<br/>Fabric / Forge / NeoForge 的启动差异"]
+    DRV --> JVM["游戏 JVM 与加载器"]
+```
 
 ## 一、安装
 
@@ -53,7 +61,17 @@ java -jar mclhr.jar mc mods   --instance <dir>
 
 `check` 只报告缺失、重复、损坏，不解析依赖；`doctor` 给出环境诊断；`mods` 列出扫描到的模组。
 
-> 📷 配图建议：`mc check` 输出示例，标注缺失/重复/损坏三类结果。（待补图）
+```mermaid
+flowchart TD
+    CMD["mc check --instance 实例目录 --side server --deep"] --> READ["逐条目读取 classpath 与声明类"]
+    READ --> MISS{"条目存在且可读"}
+    MISS -->|"否"| R1["缺失：报告路径，退出码 1"]
+    MISS -->|"是"| DUP{"类名在 classpath 中重复"}
+    DUP -->|"是"| R2["重复：ERROR duplicate-class，退出码 1"]
+    DUP -->|"否"| FULL{"--deep 全量读取通过"}
+    FULL -->|"否"| R3["损坏：报告损坏条目，退出码 1"]
+    FULL -->|"是"| OK["通过：退出码 0"]
+```
 
 ## 五、驱动
 
@@ -110,7 +128,13 @@ java -jar mclhr.jar mc drivers --verify drivers.sha256
 
 在复制命令之前，先把运行条件对齐。mclhr 本体只是一个 jar，但它依赖的外部条件比「下载一个文件」多几项：JDK 版本、实例目录形状、库仓布局、驱动目录，以及服务端的启动契约。
 
-> 📷 配图建议：mclhr 的 jar、实例目录、库仓与驱动目录四者关系图。（待补图）
+```mermaid
+flowchart LR
+    JAR["mclhr.jar<br/>CLI 与 -javaagent"] --> INST["实例目录<br/>versions/、libraries/、mods/、natives/、.mclhr/"]
+    JAR --> STORE["库仓<br/>libraries（Maven 布局）<br/>shared-libraries（扁平布局）"]
+    JAR --> DRV["驱动目录<br/>--drivers、.mclhr/drivers、core 内嵌"]
+    INST -->|"实例库固定从 libraries/ 解析"| STORE
+```
 
 | 项目 | 要求 | 自检方式 |
 |---|---|---|
@@ -319,7 +343,19 @@ java -cp "$cp;your-app.jar" com.example.Main
 8. 用服务管理器托管 `java @run.args`，工作目录设为实例根，并把 stdout/stderr 收进日志文件；
 9. 停机时先发送 `stop`（Minecraft 服务端从标准输入读取该命令），等待进程自行退出并写完存档，再考虑强制结束。
 
-> 📷 配图建议：服务器部署流程：info 确认 → plan 检查 → check 预检 → run 启动 → stop 停机。（待补图）
+```mermaid
+flowchart TD
+    INSTALL["官方安装器装服务端<br/>确认 libraries/ 与 versions/ 存在"] --> INFO["mc info：确认加载器与 Java 要求"]
+    INFO --> PLAN["mc plan --side server --print desc<br/>检查主类、classpath、module path"]
+    PLAN -->|"计划无法生成，退出码 2"| FIX["检查 versions/、安装器 args 文件与 server.jar"]
+    PLAN -->|"计划正常"| CHECK["mc check --side server --deep"]
+    CHECK -->|"退出码非 0"| FIX2["按报告修复制品，不要带 --no-check 启动"]
+    CHECK -->|"退出码 0"| USE{"常驻服务还是无头验证"}
+    USE -->|"常驻"| ARG["mc plan --print argfile --out run.args<br/>java @run.args 交给服务管理器托管"]
+    USE -->|"无头验证"| RUN["mc run --side server"]
+    ARG --> STOP["发送 stop，等待进程退出并写完存档"]
+    RUN --> STOP
+```
 
 为什么常驻服务推荐 argfile 而不是 `mc run`：`mc run` 会接管子进程 stdin 用于发送停止标记，交互式命令不会被转发，只适合无头验证与排障；argfile 把启动权交给服务管理器，行为最可控。
 
@@ -443,7 +479,15 @@ else { throw 'bad invocation' }
 - 同一个 id 出现两次时报 `重复的驱动 id`，先把重复 jar 挪出目录；
 - 驱动自身抛错会被包装成 `驱动 <id> 挂载失败`，原异常在 cause 里，加 DEBUG 可见更多上下文。
 
-> 📷 配图建议：`mc drivers --verify` 的四种结果标记截图。（待补图）
+```mermaid
+flowchart TD
+    VERIFY["mc drivers --verify drivers.sha256"] --> CMP["清单中的每一条与已加载驱动比对"]
+    CMP --> Q{"比对结果"}
+    Q -->|"摘要一致"| OK["OK：通过"]
+    Q -->|"摘要不同"| MIS["MISMATCH：计入失败，退出码 1"]
+    Q -->|"清单有、实际未加载"| MISS["MISSING：计入失败，退出码 1"]
+    Q -->|"已加载、清单里没有"| EXTRA["EXTRA：只提示，不计入失败"]
+```
 
 ## 十八、安全检查清单
 

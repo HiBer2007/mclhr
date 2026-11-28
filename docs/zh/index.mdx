@@ -5,6 +5,15 @@ description: 用户、整合包作者与开发者文档入口。
 
 # mclhr 中文文档
 
+```mermaid
+flowchart LR
+    C["CLI / Agent"] --> P["启动计划"]
+    P --> D["loader-driver"]
+    D --> L["Fabric / Forge / NeoForge"]
+    P --> S["store / 库解析"]
+    S --> L
+```
+
 - [用户 / 服务器管理员](/zh/users/mclhr)
 - [整合包作者指南](/zh/pack-authors/mclhr)
 - [开发者文档](/zh/developers/mclhr)

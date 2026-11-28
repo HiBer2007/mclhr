@@ -9,7 +9,40 @@ toc: true
 
 mclhr 的核心原则是：**只决定加载器的输入是什么，并保证输入完整、可读、不重复**。加载器内部的类加载、依赖求解、remap、Mixin 应用和单个 mod 兼容补丁不属于它。
 
-> 📷 配图建议：mclhr 模块图，core 与 ld-spi、三个驱动、CLI/Agent 的关系。（待补图）
+```mermaid
+flowchart TB
+    subgraph Launcher["宿主启动器进程"]
+        CLI["MclhrCli / McCli"]
+        Facade["Mclhr 门面：Builder + Resolver"]
+        Planner["ext.minecraft LaunchPlanner"]
+    end
+    subgraph Core["mclhr.jar（core）"]
+        Registry["DriverRegistry + DriverClassLoader"]
+        Bus["DefaultMclhrBus"]
+        Check["IntegrityChecker"]
+        Agent["MclhrAgent（premain）"]
+    end
+    SPI["mclhr-ld-spi：Driver / MclhrBus / DTO / MclhrLog"]
+    Fabric["mclhr-driver-fabric"]
+    Forge["mclhr-driver-forge"]
+    NeoForge["mclhr-driver-neoforge"]
+    CLI --> Facade
+    Facade --> Planner
+    Planner --> Bus
+    Planner --> Check
+    Planner --> Plan["LaunchPlan（纯数据）"]
+    Registry --> Bus
+    Registry --> Fabric
+    Registry --> Forge
+    Registry --> NeoForge
+    Bus --> SPI
+    Fabric --> SPI
+    Forge --> SPI
+    NeoForge --> SPI
+    Plan --> Agent
+    Plan --> Game["游戏 JVM"]
+    Agent --> Game
+```
 
 ## 一、模块
 
@@ -135,7 +168,27 @@ Agent 不替代加载器，只把计划中的 JVM 侧输入补齐。
 - JavaFX 平台不匹配；
 - 把依赖求解塞进 mclhr。
 
-> 📷 配图建议：Driver 独立 ClassLoader 与父加载器暴露边界的类图。（待补图）
+```mermaid
+flowchart TD
+    Host["宿主启动器 / 脚本"] --> CLI["MclhrCli / McCli"]
+    Host --> Lib["作为库嵌入的 Mclhr 门面"]
+    CLI --> Registry["DriverRegistry"]
+    Lib --> Registry
+    Registry --> L1["fabric 驱动 ClassLoader"]
+    Registry --> L2["forge 驱动 ClassLoader"]
+    Registry --> L3["neoforge 驱动 ClassLoader"]
+    L1 --> Contract["父加载器：com.hibernet.mclhr.ld.* 与 JDK"]
+    L2 --> Contract
+    L3 --> Contract
+    L1 --> Own1["驱动自带依赖：ASM / Gson"]
+    L2 --> Own2["驱动自带依赖：Kotlin 标准库"]
+    L3 --> Own3["驱动自带依赖：自己的运行时"]
+    L1 -.->|禁止| CoreImpl["core 内部包：bus / check / ext.minecraft"]
+    L2 -.->|禁止| CoreImpl
+    L3 -.->|禁止| CoreImpl
+    Excess["反例：父优先白名单塞进 core 内部包"] -.->|耦合内部实现| CoreImpl
+    Leak["反例：驱动实现类打进 core"] -.->|热替换失效| L1
+```
 
 ## 十三、架构总览与模块职责
 
@@ -178,7 +231,35 @@ flowchart TB
 
 把驱动做成独立 jar 有三个直接收益：核心不再包含任何加载器知识；驱动可以单独发布、单独回滚；故障能精确归因到某个 jar 与某个驱动 id。代价是必须为每个驱动准备独立类加载器，相关规则见第十六节。
 
-> 📷 配图建议：启动器进程里的「发现驱动 → 隔离加载 → mount → dispatch → 合并草稿」时序图，标出 Registry、ClassLoader、Bus、LaunchPlanner 四个参与者。（待补图）
+```mermaid
+sequenceDiagram
+    participant LP as LaunchPlanner
+    participant R as DriverRegistry
+    participant CL as DriverClassLoader
+    participant D as Driver 实例
+    participant B as DefaultMclhrBus
+    participant DR as LaunchDraft
+    LP->>R: 发现驱动，显式目录优先于实例目录、内嵌、内置回退
+    R->>CL: 每个驱动 jar 新建一个 child-first 加载器
+    CL->>D: ServiceLoader 读取 META-INF/services 条目
+    R->>D: mount(bus)
+    D->>B: subscribe(ComposeLaunch, 90 或 100)
+    Note over R: id 重复或 apiVersion 不符时直接失败
+    LP->>B: handles(ComposeLaunch.class)
+    alt 没有驱动处理该操作
+        B-->>LP: false
+        LP->>LP: 走 core 内置 fallback 分支
+    else 有驱动处理
+        B-->>LP: true
+        LP->>B: dispatch(ComposeLaunch.INSTANCE, DriverContext)
+        loop 按 priority 升序，同值按驱动 id 字典序
+            B->>D: 调用处理器，共享同一个结果对象
+            D->>DR: mainClass / artifact / property / jvmArg / programArg / note
+        end
+        B-->>LP: 合并后的 LaunchDraft
+        LP->>LP: 合成 LaunchPlan 纯数据
+    end
+```
 
 ## 十四、ld-spi 总线：订阅、优先级与 DTO
 
@@ -326,7 +407,35 @@ com.example.mclhr.driver.ExampleDriver
 
 由此派生出三条实践规则：不要把自己的类「注册」到父加载器；不要在驱动之间共享静态状态，所有跨驱动通信都走总线上的草稿对象；不要假设驱动与宿主共用同一个 ClassLoader，任何 `instanceof` 判断都限定在 ld-spi 类型上。
 
-> 📷 配图建议：DriverClassLoader 的类图，画出一个父加载器与三个子加载器，标注哪些包走父优先、哪些走 child-first。（待补图）
+```mermaid
+flowchart LR
+    subgraph ParentLoader["父加载器：core 所在 ClassLoader"]
+        Contract["com.hibernet.mclhr.ld.*"]
+        JdkPkgs["java.* javax.* jdk.* sun.* com.sun.*"]
+        XmlPkgs["org.w3c.* org.xml.* org.ietf.*"]
+        CorePkgs["com.hibernet.mclhr.bus 等 core 内部包"]
+    end
+    subgraph ChildLoaders["每个驱动一个 DriverClassLoader，child-first"]
+        L1["fabric 驱动"]
+        L2["forge 驱动"]
+        L3["neoforge 驱动"]
+    end
+    L1 -->|父优先| Contract
+    L2 -->|父优先| Contract
+    L3 -->|父优先| Contract
+    L1 -->|父优先| JdkPkgs
+    L2 -->|父优先| JdkPkgs
+    L3 -->|父优先| JdkPkgs
+    L1 -->|父优先| XmlPkgs
+    L2 -->|父优先| XmlPkgs
+    L3 -->|父优先| XmlPkgs
+    L1 -.->|child-first 命中| P1["驱动私有包 com.example.*"]
+    L2 -.->|child-first 命中| P2["驱动自带依赖，例如 ASM"]
+    L3 -.->|child-first 命中| P3["驱动自带依赖，例如 Kotlin 标准库"]
+    L1 -.->|找不到才回退，禁止依赖| CorePkgs
+    L2 -.->|找不到才回退，禁止依赖| CorePkgs
+    L3 -.->|找不到才回退，禁止依赖| CorePkgs
+```
 
 ## 十七、Core API：Builder、store、maven、resolve、classpath
 
@@ -556,7 +665,34 @@ agent 与 CLI 共用同一份解析结果，这是「原子应用」的关键：
 
 agent 不做字节码变换。如果宿主自己已经有 `-javaagent`，把 mclhr 排在前面即可：先应用计划，再做字节码拦截。
 
-> 📷 配图建议：premain 阶段的时序图，展示 agent 读计划、派发 ApplyJvm、追加 classpath、redefineModule 的顺序与失败回退分支。（待补图）
+```mermaid
+sequenceDiagram
+    participant JVM as JVM premain
+    participant A as MclhrAgent
+    participant R as DriverRegistry
+    participant B as DefaultMclhrBus
+    participant I as Instrumentation
+    JVM->>A: -javaagent:mclhr.jar=plan.json
+    A->>A: 先读 =path 参数，其次读 -Dmclhr.agent.plan
+    alt 两个来源都没有
+        A-->>JVM: 打印 agent 空闲后返回，不报错
+    end
+    A->>R: 除非 -Dmclhr.noDrivers=true，否则加载注册表
+    R->>R: 优先 -Dmclhr.drivers，回退 core 内嵌驱动
+    A->>B: handles(ApplyJvm.class)
+    alt 有驱动处理 ApplyJvm
+        A->>B: dispatch(ApplyJvm.INSTANCE, DriverContext)
+        B-->>A: JvmDraft 的属性 / extraClasspath / opens / exports
+        A->>A: 把草稿合并进原计划
+    else 无驱动或驱动失败
+        A->>A: 只告警，继续用原计划，不让游戏起不来
+    end
+    A->>A: System.setProperty 逐条应用，早于加载器读取配置
+    A->>I: appendToSystemClassLoaderSearch 追加存在的 jar
+    I-->>A: 跳过不存在的与已在 java.class.path 的条目
+    A->>I: redefineModule 应用 opens 与 exports
+    I-->>A: verbose 时用 isOpen 与 isExported 自检并打印结果
+```
 
 ## 二十一、完整性检查与驱动 SHA-256 清单
 

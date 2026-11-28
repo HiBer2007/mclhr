@@ -9,7 +9,22 @@ toc: true
 
 mclhr separates a modpack's libraries, launch plan, and loader differences from launcher code. Pack authors need to understand instance layout, store priority, launch manifests, and drivers to build portable, verifiable packs.
 
-> 📷 Suggested image: instance directory tree and multi-store priority diagram. (image pending)
+```mermaid
+flowchart TD
+    MAN["mclhr.json: core library manifest, resolve and classpath only"] --> RES["MclhrResolver: looks stores up in order"]
+    LIB["libraries/: Maven-layout instance libraries (authoritative)"] --> RES
+    SHR["shared-libraries/: flat shared store reused across instances"] --> RES
+    RES --> B1["Mclhr.builder(): call order is lookup order"]
+    B1 --> S1["store 1: flat(shared-libraries)"]
+    S1 --> S2["store 2: maven(instance/libraries)"]
+    S2 --> S3["store 3: custom MclhrStore"]
+    S3 --> WIN["first hit wins: exists and is a regular file, size and mtime are never compared"]
+    WIN --> NOTE["LaunchPlanner mounts exactly one maven(instance/libraries) and fails on a miss"]
+    VER["versions/: version JSON and client jar with inheritsFrom"] --> MC["mc info / plan / run / check"]
+    MOD["mods/: the only mod directory loaders scan"] --> MC
+    DOT[".mclhr/: drivers, mods.json, materialized.json"] --> MC
+    NAT["natives/ and assets/: client natives and assets"] --> MC
+```
 
 ## 1. Instance layout
 
@@ -108,7 +123,22 @@ Priority follows insertion order; the first hit wins. Shared stores suit reuse a
 
 Rule 4 is deliberate: a bad file must not be silently masked by a good copy in a later store, or the pack behaves differently on different machines.
 
-> 📷 Suggested image: coordinate to store chain to hit, plus SHA-1 verification decision flow. (image pending)
+```mermaid
+flowchart TD
+    REQ["library request: downloads.artifact.path from the version JSON, or a coordinate"] --> HAS{"request carries a relative path?"}
+    HAS -->|"yes"| PATH["call findPath on every store in order"]
+    HAS -->|"no"| COORD["call find with the coordinate in store order"]
+    PATH --> PHIT{"findPath hits?"}
+    PHIT -->|"no"| COORD
+    PHIT -->|"yes"| SHA{"SHA-1 matches the manifest?"}
+    COORD --> CHIT{"find hits?"}
+    CHIT -->|"yes"| SHA
+    CHIT -->|"no"| MISS{"optional=true or allowMissing()?"}
+    MISS -->|"yes"| NIL["return null: caller skips it and logs at DEBUG"]
+    MISS -->|"no"| FAIL["throw library not found with coordinate, file name, and stores"]
+    SHA -->|"yes"| ACCEPT["return the file path to the classpath"]
+    SHA -->|"no"| THROW["throw a SHA-1 mismatch immediately, never fall through to later stores"]
+```
 
 ### Mixed-store advice
 
@@ -224,7 +254,24 @@ Driver priorities: Fabric 100, Forge 90, NeoForge 90; the bus dispatches in `(pr
 - NeoForge: `fml.modFolders` takes **jar files** (`InDevFolderLocator` treats entries as files), so the driver expands each directory into sorted `*.jar` paths and warns "no jars in NeoForge extra mod directory" for an empty one;
 - Forge: neither 1.20.1 nor 26.3 fmlloader has an equivalent property, so the driver only warns "Forge does not support extra mod directory properties; materialize or link into mods/" and you must run `mc mods sync`.
 
-> 📷 Suggested image: the two-phase bus (ComposeLaunch planning phase and ApplyJvm premain phase) with extra mod directory data flow. (image pending)
+```mermaid
+flowchart TD
+    INPUT["pack input: --version, --mod-dir, --drivers"] --> BUS["DefaultMclhrBus: dispatch in priority then driverId order"]
+    BUS --> C["compose phase ComposeLaunch: runs in the launcher process"]
+    C --> F1["Fabric / Quilt: switch to KnotServer, set fabric.gameJarPath, add intermediary"]
+    C --> G1["Forge: set -DlibraryDirectory, warn when extra mod directories arrive"]
+    C --> N1["NeoForge: set -DlibraryDirectory and -Dfml.modFolders"]
+    C --> PLAN["LaunchPlan: pure data, preview with --print desc"]
+    PLAN --> AGENT["game JVM: MclhrAgent premain"]
+    AGENT --> A["premain phase ApplyJvm"]
+    A --> F2["Fabric: fabric.addMods takes a directory list"]
+    A --> G2["Forge: no equivalent property, warn only"]
+    A --> N2["NeoForge: directories expanded into a sorted jar list"]
+    F2 --> LOAD["loader scans mods/ and the extra mod directories"]
+    N2 --> LOAD
+    G2 --> SYNC["mc mods sync projects external directories into mods/"]
+    SYNC --> LOAD
+```
 
 ## 5. Mod directories
 
@@ -391,7 +438,36 @@ The first five rows are general symptoms; the last five quote exact CLI text. mc
 | Agent warning: module java.base not found, skipping sun.security.util | wrong target module name for opens/exports | copy the module names from the installer args file |
 | Mod materialization has conflicts, see the report above | a same-named file in `mods/` was not created by mclhr | inspect `NAME_COLLISION` with `--dry-run`, move it away, rerun |
 
-> 📷 Suggested image: `mc mods sync` before/after comparison of the mods directory and state file. (image pending)
+```mermaid
+flowchart TD
+    START["mc mods sync: sources sorted by descending priority, then path string"] --> SCAN["project *.jar only, skip *.disabled.jar, never touch the sources"]
+    SCAN --> STATE["read mods/ targets and .mclhr/materialized.json"]
+    SCAN -.-> SKIP["SKIPPED: metadata read or projection failed, counted as a failure"]
+    STATE --> EXISTS{"target name already exists?"}
+    EXISTS -->|"no"| CREATE["LINKED / COPIED / SYMLINKED: new projection"]
+    EXISTS -->|"yes"| CREATED{"target created by mclhr?"}
+    CREATED -->|"no"| COLLIDE["NAME_COLLISION: skip and count as a failure"]
+    CREATED -->|"yes"| SAME{"target hash matches the source?"}
+    SAME -->|"yes"| EXIST["EXISTING: idempotent skip, no rewrite"]
+    SAME -->|"no"| REPLACE["REPLACED: delete then rebuild"]
+    CREATE --> DUP{"modId already seen?"}
+    REPLACE --> DUP
+    DUP -->|"yes"| DUPL["DUPLICATE_ID: keep the first and record it, not a failure"]
+    DUP -->|"no"| WRITE["write the entry into materialized.json"]
+    DUPL --> WRITE
+    WRITE --> REPORT["print every action with its source"]
+    EXIST --> REPORT
+    STATE --> PRUNE{"--prune given?"}
+    PRUNE -->|"no"| REPORT
+    PRUNE -->|"yes"| OLD{"in state, not projected this run, hash unchanged?"}
+    OLD -->|"yes"| STALE["STALE: remove the expired entry"]
+    OLD -->|"no"| KEPT["keep it and warn: expired entry modified by user"]
+    STALE --> REPORT
+    KEPT --> REPORT
+    COLLIDE --> REPORT
+    SKIP --> REPORT
+    REPORT --> EXIT["exit code 1 on conflicts, else 0; --dry-run touches nothing"]
+```
 
 ## 10. FAQ
 
