@@ -1,0 +1,26 @@
+{
+  "current": "2.2.0",
+  "versions": [
+    {
+      "id": "2.2.0",
+      "label": "mclhr 2.2.0",
+      "status": "current",
+      "ref": "main",
+      "docsPath": "docs",
+      "locales": ["zh", "en"]
+    },
+    {
+      "id": "2.1.0",
+      "label": "mclhr 2.1.0",
+      "status": "archived",
+      "ref": "docs-2.1.0",
+      "docsPath": "docs",
+      "locales": ["zh", "en"]
+    }
+  ],
+  "convention": {
+    "currentRef": "main",
+    "archiveRefPattern": "docs-<version>",
+    "semantics": "Historical versions are Git refs, never copied over current pages."
+  }
+}
